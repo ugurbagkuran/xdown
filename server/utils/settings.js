@@ -5,7 +5,7 @@ const settingsPath = path.join(process.cwd(), "settings.json");
 
 export let appSettings = {
   downloadsDir: path.join(process.cwd(), "downloads"),
-  maxConcurrency: 5,
+  maxConcurrency: 16,
   showNotifications: true,
   defaultPlaybackSpeed: 1
 };
@@ -18,6 +18,9 @@ export function loadSettings() {
     }
   } catch (err) {
     console.error("Ayarlar yüklenirken hata:", err);
+  }
+  if (process.env.DOWNLOADS_DIR && process.env.DOWNLOADS_DIR.trim()) {
+    appSettings.downloadsDir = process.env.DOWNLOADS_DIR.trim();
   }
 }
 

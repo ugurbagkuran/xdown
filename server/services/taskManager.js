@@ -3,7 +3,12 @@ import path from "path";
 import crypto from "crypto";
 import { fetchBuffer } from "../utils/fetcher.js";
 import { applyDecryption } from "../utils/decrypter.js";
-import { convertToMp4 } from "./ffmpeg.js";
+import {
+  convertToMp4,
+  muxVideoAndAudioToMp4,
+  convertSegmentsToMp4,
+  muxVideoSegmentsAndAudioToMp4,
+} from "./ffmpeg.js";
 
 // Global tasks maps
 export const tasks = new Map();
@@ -51,17 +56,20 @@ export function scheduleTaskCleanup(taskId, delayMs = 10 * 60 * 1000) {
   }, delayMs).unref?.();
 }
 
-export function cleanupTaskFiles(tempDir, tsOutputPath, outputPath, options) {
+export function cleanupTaskFiles(tempDir, tsOutputPaths, outputPath, options) {
   try {
     if (tempDir && fs.existsSync(tempDir)) {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   } catch (_) {}
-  try {
-    if (tsOutputPath && fs.existsSync(tsOutputPath)) {
-      fs.unlinkSync(tsOutputPath);
-    }
-  } catch (_) {}
+  const pathsToRemove = Array.isArray(tsOutputPaths) ? tsOutputPaths : [tsOutputPaths];
+  for (const p of pathsToRemove) {
+    try {
+      if (p && fs.existsSync(p)) {
+        fs.unlinkSync(p);
+      }
+    } catch (_) {}
+  }
   if (options && options.subtitles && Array.isArray(options.subtitles)) {
     const baseName = path.basename(outputPath, path.extname(outputPath));
     for (const sub of options.subtitles) {
@@ -90,11 +98,52 @@ export function stableTempDirForOutput(outputPath) {
   return path.join(parentDir, `.temp_${base}_${hash}`);
 }
 
+function buildHeadersFromReferer(referer) {
+  if (!referer) return {};
+  try {
+    const parsed = new URL(referer);
+    return { Referer: referer, Origin: parsed.origin };
+  } catch (_) {
+    return { Referer: referer };
+  }
+}
+
+async function concatSegmentsToFile(tempDir, prefix, count, targetPath, state) {
+  const writeStream = fs.createWriteStream(targetPath);
+  try {
+    for (let i = 0; i < count; i++) {
+      if (state.status === "cancelled") {
+        break;
+      }
+      const segmentPath = path.join(tempDir, `${prefix}_${i}.ts`);
+      if (fs.existsSync(segmentPath)) {
+        const readStream = fs.createReadStream(segmentPath);
+        await new Promise((resolve, reject) => {
+          readStream.pipe(writeStream, { end: false });
+          readStream.on("end", resolve);
+          readStream.on("error", reject);
+        });
+      }
+    }
+    writeStream.end();
+    await new Promise((resolve, reject) => {
+      writeStream.on("finish", resolve);
+      writeStream.on("error", reject);
+    });
+  } catch (err) {
+    writeStream.destroy();
+    throw err;
+  }
+}
+
 export async function runTask(taskId, urls, outputPath, options) {
   const state = tasks.get(taskId);
   if (!state) return;
-  
-  const concurrencyLimit = parseInt(options.concurrency || 5, 10);
+
+  const concurrencyLimit = parseInt(options.concurrency || 16, 10);
+  const audioUrls = Array.isArray(options.audioUrls) ? options.audioUrls : [];
+  const hasSeparateAudio = audioUrls.length > 0;
+  state.total = urls.length + audioUrls.length;
 
   // Download subtitles if provided
   if (options.subtitles && Array.isArray(options.subtitles)) {
@@ -102,9 +151,8 @@ export async function runTask(taskId, urls, outputPath, options) {
       if (sub.src) {
         try {
           state.logs.push(`Altyazı indiriliyor: ${sub.label || sub.lang}...`);
-          const subBuf = await fetchBuffer(sub.src, {
-            Referer: "https://www.diziyou.one/",
-          });
+          const subReferer = sub.referer || options.referer || "https://dizibal.org/";
+          const subBuf = await fetchBuffer(sub.src, buildHeadersFromReferer(subReferer));
           const baseName = path.basename(outputPath, path.extname(outputPath));
           const subFileName = `${baseName}.${sub.lang || "tr"}.vtt`;
           const subPath = path.join(path.dirname(outputPath), subFileName);
@@ -112,18 +160,28 @@ export async function runTask(taskId, urls, outputPath, options) {
           state.logs.push(`Altyazı başarıyla kaydedildi: ${subFileName}`);
         } catch (subErr) {
           state.logs.push(
-            `Altyazı indirme hatası (${sub.label}): ${subErr.message}`,
+            `Altyazı indirme hatası (${sub.label || sub.lang}): ${subErr.message}`,
           );
         }
       }
     }
   }
-  const extraHeaders = options.referer ? { Referer: options.referer } : {};
 
+  const extraHeaders = buildHeadersFromReferer(options.referer);
   const isMp4 = outputPath.toLowerCase().endsWith(".mp4");
+  const finalMp4Path = isMp4
+    ? outputPath
+    : outputPath.replace(/\.[^.]+$/i, "") + ".mp4";
   const tsOutputPath = isMp4
     ? outputPath.replace(/\.mp4$/i, ".ts")
     : outputPath;
+  const videoTsPath = hasSeparateAudio
+    ? outputPath.replace(/\.[^.]+$/i, "") + ".video.ts"
+    : tsOutputPath;
+  const audioTsPath = hasSeparateAudio
+    ? outputPath.replace(/\.[^.]+$/i, "") + ".audio.ts"
+    : null;
+  const tempOutputs = hasSeparateAudio ? [videoTsPath, audioTsPath] : [tsOutputPath];
 
   // Create temporary directory for segment files
   const tempDir = stableTempDirForOutput(outputPath);
@@ -137,33 +195,44 @@ export async function runTask(taskId, urls, outputPath, options) {
     return;
   }
 
+  const videoPrefix = hasSeparateAudio ? "video" : "segment";
+  const audioPrefix = "audio";
+
   // Count already downloaded segments
   let resumedCount = 0;
   try {
     for (let i = 0; i < urls.length; i++) {
-      const segmentPath = path.join(tempDir, `segment_${i}.ts`);
+      const segmentPath = path.join(tempDir, `${videoPrefix}_${i}.ts`);
       if (fs.existsSync(segmentPath)) {
         const st = fs.statSync(segmentPath);
-        if (st.isFile() && st.size > 0) {
-          resumedCount++;
+        if (st.isFile() && st.size > 0) resumedCount++;
+      }
+    }
+    if (hasSeparateAudio) {
+      for (let i = 0; i < audioUrls.length; i++) {
+        const segmentPath = path.join(tempDir, `${audioPrefix}_${i}.ts`);
+        if (fs.existsSync(segmentPath)) {
+          const st = fs.statSync(segmentPath);
+          if (st.isFile() && st.size > 0) resumedCount++;
         }
       }
     }
     if (resumedCount > 0) {
       state.completed = resumedCount;
       state.logs.push(
-        `Kaldığı yerden devam: ${resumedCount}/${urls.length} segment zaten indirilmiş, atlanıyor.`,
+        `Kaldığı yerden devam: ${resumedCount}/${state.total} segment zaten indirilmiş, atlanıyor.`,
       );
     }
   } catch (_) {}
 
-  // Mirror host validation
+  // Mirror host validation (only when more than 1 candidate host is provided)
   let activeCandidateHosts = [];
-  let effectiveConcurrencyLimit = concurrencyLimit;
+  let effectiveConcurrencyLimit = Math.max(1, Math.min(concurrencyLimit, 32));
 
   if (
+    !hasSeparateAudio &&
     options.candidateHosts &&
-    options.candidateHosts.length > 0 &&
+    options.candidateHosts.length > 1 &&
     urls.length > 0
   ) {
     state.logs.push("Ayna sunucular test ediliyor...");
@@ -182,13 +251,47 @@ export async function runTask(taskId, urls, outputPath, options) {
         "Ayna sunucular bu video için pasif. Orijinal sunucudan indiriliyor...",
       );
       activeCandidateHosts = [];
-      effectiveConcurrencyLimit = Math.min(concurrencyLimit, 4);
     }
-  } else {
-    effectiveConcurrencyLimit = Math.min(concurrencyLimit, 4);
   }
 
-  const queue = urls.map((url, idx) => ({ url, idx }));
+  const videoDecryptOpts = {
+    method: options.method || "none",
+    key: options.key || "",
+    iv: options.iv || "",
+    stripBytes: options.stripBytes || 0,
+    mediaSequence: options.mediaSequence || 0,
+  };
+  const audioDecryptOpts = hasSeparateAudio
+    ? {
+        method: (options.audioDecryption && options.audioDecryption.method) || "none",
+        key: (options.audioDecryption && options.audioDecryption.key) || "",
+        iv: (options.audioDecryption && options.audioDecryption.iv) || "",
+        stripBytes: (options.audioDecryption && options.audioDecryption.stripBytes) || 0,
+        mediaSequence: (options.audioDecryption && options.audioDecryption.mediaSequence) || 0,
+      }
+    : null;
+
+  const queue = urls.map((url, idx) => ({
+    url,
+    idx,
+    prefix: videoPrefix,
+    label: hasSeparateAudio ? `Video #${idx}` : `Segment #${idx}`,
+    decryptOpts: videoDecryptOpts,
+    useMirrors: activeCandidateHosts.length > 1,
+  }));
+  if (hasSeparateAudio) {
+    audioUrls.forEach((url, idx) => {
+      queue.push({
+        url,
+        idx,
+        prefix: audioPrefix,
+        label: `Ses #${idx}`,
+        decryptOpts: audioDecryptOpts,
+        useMirrors: false,
+      });
+    });
+  }
+
   let currentIndex = 0;
 
   const runWorker = async () => {
@@ -196,7 +299,7 @@ export async function runTask(taskId, urls, outputPath, options) {
       if (state.status === "cancelled") break;
       const item = queue[currentIndex++];
 
-      const segmentPath = path.join(tempDir, `segment_${item.idx}.ts`);
+      const segmentPath = path.join(tempDir, `${item.prefix}_${item.idx}.ts`);
       try {
         if (fs.existsSync(segmentPath)) {
           const st = fs.statSync(segmentPath);
@@ -206,12 +309,9 @@ export async function runTask(taskId, urls, outputPath, options) {
         }
       } catch (_) {}
 
-      const staggerDelay = Math.floor(Math.random() * 150);
-      await new Promise((resolve) => setTimeout(resolve, staggerDelay));
-
       let segmentUrl = item.url;
       let usingAlternative = false;
-      if (activeCandidateHosts.length > 0) {
+      if (item.useMirrors && activeCandidateHosts.length > 1) {
         try {
           const parsed = new URL(item.url);
           const targetHost =
@@ -240,7 +340,7 @@ export async function runTask(taskId, urls, outputPath, options) {
         } catch (err) {
           const errStr = err.message || err.toString();
           state.logs.push(
-            `Segment #${item.idx} indirme hatası (Deneme ${attempt}/5): ${errStr}`,
+            `${item.label} indirme hatası (Deneme ${attempt}/5): ${errStr}`,
           );
 
           if (errStr.includes("HTTP Status 404")) {
@@ -257,19 +357,22 @@ export async function runTask(taskId, urls, outputPath, options) {
 
       if (success && buffer) {
         try {
-          const decrypted = applyDecryption(buffer, options.method, options);
+          const decrypted = applyDecryption(buffer, item.decryptOpts.method, {
+            ...item.decryptOpts,
+            segmentIndex: item.idx,
+          });
           await fs.promises.writeFile(segmentPath, decrypted);
           state.completed++;
         } catch (err) {
           state.failed++;
           state.logs.push(
-            `Segment #${item.idx} deşifre/yazma hatası: ${err.message || err}`,
+            `${item.label} deşifre/yazma hatası: ${err.message || err}`,
           );
         }
       } else {
         state.failed++;
         state.logs.push(
-          `Segment #${item.idx} 5 deneme sonrasında indirilemedi.`,
+          `${item.label} 5 deneme sonrasında indirilemedi.`,
         );
       }
     }
@@ -283,56 +386,8 @@ export async function runTask(taskId, urls, outputPath, options) {
   await Promise.all(workers);
 
   if (state.status === "cancelled") {
-    cleanupTaskFiles(tempDir, tsOutputPath, outputPath, options);
+    cleanupTaskFiles(tempDir, tempOutputs, outputPath, options);
     state.logs.push("Görev iptal edildi. Geçici dosyalar temizlendi.");
-    scheduleTaskCleanup(taskId);
-    return;
-  }
-
-  state.logs.push(
-    "Segment indirmeleri tamamlandı. Dosyalar birleştiriliyor...",
-  );
-
-  const writeStream = fs.createWriteStream(tsOutputPath);
-
-  try {
-    for (let i = 0; i < urls.length; i++) {
-      if (state.status === "cancelled") {
-        break;
-      }
-      const segmentPath = path.join(tempDir, `segment_${i}.ts`);
-      if (fs.existsSync(segmentPath)) {
-        const readStream = fs.createReadStream(segmentPath);
-        await new Promise((resolve, reject) => {
-          readStream.pipe(writeStream, { end: false });
-          readStream.on("end", resolve);
-          readStream.on("error", reject);
-        });
-      }
-    }
-
-    writeStream.end();
-
-    await new Promise((resolve, reject) => {
-      writeStream.on("finish", resolve);
-      writeStream.on("error", reject);
-    });
-  } catch (err) {
-    writeStream.destroy();
-    state.logs.push(`Birleştirme sırasında hata oluştu: ${err.message}`);
-    state.status = "error";
-    return;
-  }
-
-  try {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  } catch (_) {}
-
-  if (state.status === "cancelled") {
-    cleanupTaskFiles(tempDir, tsOutputPath, outputPath, options);
-    state.logs.push(
-      "Görev birleştirme esnasında iptal edildi. Geçici çıktı temizlendi.",
-    );
     scheduleTaskCleanup(taskId);
     return;
   }
@@ -343,21 +398,71 @@ export async function runTask(taskId, urls, outputPath, options) {
     );
   }
 
-  if (isMp4) {
+  if (hasSeparateAudio) {
     state.logs.push(
-      "TS birleştirme tamamlandı. MP4 dönüşümü başlatılıyor (FFmpeg, kalite kaybı olmadan)...",
+      "Ses parçaları birleştiriliyor ve video doğrudan FFmpeg'e aktarılıyor (kayıpsız mux)...",
     );
     try {
-      await convertToMp4(tsOutputPath, outputPath, state);
-      try {
-        fs.unlinkSync(tsOutputPath);
-      } catch (_) {}
+      await concatSegmentsToFile(tempDir, audioPrefix, audioUrls.length, audioTsPath, state);
+      if (state.status === "cancelled") {
+        cleanupTaskFiles(tempDir, [audioTsPath], outputPath, options);
+        state.logs.push("Görev birleştirme esnasında iptal edildi. Geçici çıktı temizlendi.");
+        scheduleTaskCleanup(taskId);
+        return;
+      }
+      await muxVideoSegmentsAndAudioToMp4(
+        tempDir,
+        videoPrefix,
+        urls.length,
+        audioTsPath,
+        finalMp4Path,
+        state,
+      );
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+      try { fs.unlinkSync(audioTsPath); } catch (_) {}
+      if (state.status === "cancelled") {
+        cleanupTaskFiles(tempDir, [audioTsPath, finalMp4Path], outputPath, options);
+        state.logs.push("Görev birleştirme esnasında iptal edildi. Geçici çıktı temizlendi.");
+        scheduleTaskCleanup(taskId);
+        return;
+      }
+      state.status = "completed";
+      state.outputPath = finalMp4Path;
+      state.outputName = path.basename(finalMp4Path);
+      state.logs.push(
+        `Video ve ses başarıyla birleştirildi. Video kaydedildi: downloads/${state.outputName}`,
+      );
+      scheduleTaskCleanup(taskId);
+    } catch (err) {
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+      try { fs.unlinkSync(audioTsPath); } catch (_) {}
+      state.status = "error";
+      state.logs.push(`FFmpeg ses/video birleştirme hatası: ${err.message}`);
+      scheduleTaskCleanup(taskId);
+    }
+  } else if (isMp4) {
+    state.logs.push(
+      "Segment indirmeleri tamamlandı. Doğrudan MP4'e paketleniyor (FFmpeg pipe, ara .ts kopyası yok)...",
+    );
+    try {
+      await convertSegmentsToMp4(tempDir, videoPrefix, urls.length, outputPath, state);
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+      if (state.status === "cancelled") {
+        cleanupTaskFiles(tempDir, [outputPath], outputPath, options);
+        state.logs.push("Görev birleştirme esnasında iptal edildi. Geçici çıktı temizlendi.");
+        scheduleTaskCleanup(taskId);
+        return;
+      }
       state.status = "completed";
       state.logs.push(
         `MP4 dönüşümü tamamlandı. Video kaydedildi: downloads/${path.basename(outputPath)}`,
       );
       scheduleTaskCleanup(taskId);
     } catch (err) {
+      try {
+        await concatSegmentsToFile(tempDir, videoPrefix, urls.length, tsOutputPath, state);
+      } catch (_) {}
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
       const tsBaseName = path.basename(tsOutputPath);
       state.status = "completed";
       state.outputName = tsBaseName;
@@ -367,6 +472,24 @@ export async function runTask(taskId, urls, outputPath, options) {
       scheduleTaskCleanup(taskId);
     }
   } else {
+    state.logs.push(
+      "Segment indirmeleri tamamlandı. Dosyalar birleştiriliyor...",
+    );
+    try {
+      await concatSegmentsToFile(tempDir, videoPrefix, urls.length, tsOutputPath, state);
+    } catch (err) {
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+      state.logs.push(`Birleştirme sırasında hata oluştu: ${err.message}`);
+      state.status = "error";
+      return;
+    }
+    try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+    if (state.status === "cancelled") {
+      cleanupTaskFiles(tempDir, [tsOutputPath], outputPath, options);
+      state.logs.push("Görev birleştirme esnasında iptal edildi. Geçici çıktı temizlendi.");
+      scheduleTaskCleanup(taskId);
+      return;
+    }
     state.status = "completed";
     state.logs.push(
       `İşlem başarıyla tamamlandı. Video kaydedildi: downloads/${path.basename(outputPath)}`,

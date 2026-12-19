@@ -1,13 +1,17 @@
 import { apiGetSettings, apiSaveSettings, apiSelectFolder } from "../services/api.js";
 
 // DOM Elements
-let elDownloadsDirInput, elBtnSelectDir, elConcurrencySelect, 
+let elDownloadsDirInput, elBtnSelectDir, elConcurrencySelect,
+    elConcurrentTasksSelect, elTransferProviderSelect, elAutoTransferCheckbox,
     elPlaybackSpeedSelect, elNotificationsCheckbox, elBtnSave;
 
 function getElements() {
   elDownloadsDirInput = document.getElementById("settings-downloads-dir");
   elBtnSelectDir = document.getElementById("btn-settings-select-dir");
   elConcurrencySelect = document.getElementById("settings-concurrency");
+  elConcurrentTasksSelect = document.getElementById("settings-concurrent-tasks");
+  elTransferProviderSelect = document.getElementById("settings-transfer-provider");
+  elAutoTransferCheckbox = document.getElementById("settings-auto-transfer");
   elPlaybackSpeedSelect = document.getElementById("settings-playback-speed");
   elNotificationsCheckbox = document.getElementById("settings-notifications");
   elBtnSave = document.getElementById("btn-settings-save");
@@ -20,7 +24,20 @@ async function loadSettingsFromServer() {
     if (data.success && data.settings) {
       const s = data.settings;
       if (elDownloadsDirInput) elDownloadsDirInput.value = s.downloadsDir || "";
-      if (elConcurrencySelect) elConcurrencySelect.value = String(s.maxConcurrency || 5);
+      if (elConcurrencySelect) {
+        const val = String(s.maxConcurrency || 16);
+        elConcurrencySelect.value = elConcurrencySelect.querySelector(`option[value="${val}"]`) ? val : "16";
+      }
+      if (elConcurrentTasksSelect) {
+        const val = String(s.maxConcurrentTasks || 4);
+        elConcurrentTasksSelect.value = elConcurrentTasksSelect.querySelector(`option[value="${val}"]`) ? val : "4";
+      }
+      if (elTransferProviderSelect) {
+        elTransferProviderSelect.value = s.transferProvider || "gofile";
+      }
+      if (elAutoTransferCheckbox) {
+        elAutoTransferCheckbox.checked = !!s.autoUploadTransfer;
+      }
       if (elPlaybackSpeedSelect) elPlaybackSpeedSelect.value = String(s.defaultPlaybackSpeed || 1);
       if (elNotificationsCheckbox) elNotificationsCheckbox.checked = !!s.showNotifications;
     }
@@ -38,7 +55,10 @@ async function saveSettingsToServer() {
 
   const settingsData = {
     downloadsDir: elDownloadsDirInput ? elDownloadsDirInput.value.trim() : "",
-    maxConcurrency: elConcurrencySelect ? parseInt(elConcurrencySelect.value, 10) : 5,
+    maxConcurrency: elConcurrencySelect ? parseInt(elConcurrencySelect.value, 10) : 16,
+    maxConcurrentTasks: elConcurrentTasksSelect ? parseInt(elConcurrentTasksSelect.value, 10) : 4,
+    transferProvider: elTransferProviderSelect ? elTransferProviderSelect.value : "gofile",
+    autoUploadTransfer: elAutoTransferCheckbox ? elAutoTransferCheckbox.checked : false,
     defaultPlaybackSpeed: elPlaybackSpeedSelect ? parseFloat(elPlaybackSpeedSelect.value) : 1,
     showNotifications: elNotificationsCheckbox ? elNotificationsCheckbox.checked : true
   };

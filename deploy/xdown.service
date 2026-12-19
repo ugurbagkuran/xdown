@@ -1,0 +1,26 @@
+[Unit]
+Description=xdown Rust Media Downloader Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/xdown
+Environment=HOST=0.0.0.0
+Environment=PORT=3000
+Environment=STATIC_DIR=/opt/xdown
+Environment=DOWNLOADS_DIR=/opt/xdown/downloads
+Environment=MAX_CONCURRENT_TASKS=4
+Environment=MAX_GLOBAL_CONNECTIONS=32
+Environment=AUTO_UPLOAD_TRANSFER=false
+Environment=TRANSFER_PROVIDER=gofile
+Environment=XDOWN_USER=ugur
+Environment=XDOWN_PASS=BURAYA_GUCLU_SIFRE_YAZ
+ExecStart=/opt/xdown/xdown-server
+Restart=always
+RestartSec=3
+MemoryMax=600M
+
+[Install]
+WantedBy=multi-user.target

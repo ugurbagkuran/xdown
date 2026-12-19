@@ -26,7 +26,8 @@ if (process.versions.electron) {
 
 import { 
   detectTsOffset, 
-  detectXorKey 
+  detectXorKey,
+  applyDecryption
 } from "./server/utils/decrypter.js";
 
 import { 
@@ -44,22 +45,29 @@ import {
 } from "./server/services/taskManager.js";
 
 import { 
-  searchSeries, 
-  getSeriesDetail, 
-  extractSeriesVideo 
+  searchSeries as searchDiziyouSeries, 
+  getSeriesDetail as getDiziyouSeriesDetail, 
+  extractSeriesVideo as extractDiziyouSeriesVideo 
 } from "./server/scrapers/diziyou.js";
+
+import {
+  searchSeries as searchDizibalSeries,
+  getSeriesDetail as getDizibalSeriesDetail,
+  extractSeriesVideo as extractDizibalSeriesVideo
+} from "./server/scrapers/dizibal.js";
 
 import { 
   searchMovies, 
   extractMoviePlayer, 
   fetchPlayerIframeUrl, 
-  extractManifestFromHtml 
+  extractStreamFromIframe,
+  computeXSp
 } from "./server/scrapers/fullhdfilmizle.js";
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(express.json());
+app.use(express.json({ limit: "25mb" }));
 app.use(express.static(__dirname));
 
 // Disable caching for all API responses
@@ -120,7 +128,10 @@ app.post("/api/settings", (req, res) => {
   }
   
   if (maxConcurrency !== undefined) {
-    appSettings.maxConcurrency = parseInt(maxConcurrency, 10) || 5;
+    const parsed = parseInt(maxConcurrency, 10);
+    appSettings.maxConcurrency = Number.isFinite(parsed)
+      ? Math.max(1, Math.min(parsed, 32))
+      : 16;
   }
   
   if (showNotifications !== undefined) {
@@ -137,14 +148,14 @@ app.post("/api/settings", (req, res) => {
 
 // ─── SEARCH & AUTO-EXTRACT ENDPOINTS ─────────────────────────────────────────
 
-// 1) Search: fullhdfilmizle.mom/?s=query (movie) or diziyou.one/?s=query (series)
+// 1) Search: fullhdfilmizle (movie) or dizibal.org (series)
 app.get("/api/search", async (req, res) => {
   const { q, type } = req.query;
   if (!q) return res.status(400).json({ error: "Arama terimi gerekli." });
 
   try {
     if (type === "series") {
-      const films = await searchSeries(q);
+      const films = await searchDizibalSeries(q);
       res.json({ success: true, films });
     } else {
       const films = await searchMovies(q);
@@ -170,17 +181,17 @@ app.get("/api/extract-player", async (req, res) => {
   }
 });
 
-// 3) Extract stream URL: admin-ajax → iframe → manifest
+// 3) Extract stream URL: admin-ajax → iframe (SetPlay/FastPlay) → manifest
 app.get("/api/extract-stream", async (req, res) => {
-  const { postId, nonce, player, filmUrl, partKey } = req.query;
+  const { postId, nonce, player, filmUrl, partKey, ajaxUrl } = req.query;
   if (!postId || !nonce)
     return res.status(400).json({ error: "postId ve nonce gerekli." });
 
-  const requestedPlayer = player || "FastPlay";
+  const requestedPlayer = player || "SetPlay";
   const allPlayers = [
     requestedPlayer,
-    "FastPlay",
     "SetPlay",
+    "FastPlay",
     "Türkçe",
     "Türkçe Altyazılı",
     "HD",
@@ -192,11 +203,16 @@ app.get("/api/extract-stream", async (req, res) => {
   ];
   const uniquePlayers = [...new Set(allPlayers)];
 
+  let filmOrigin = "https://www.fullhdfilmizle.fit/";
+  if (filmUrl) {
+    try {
+      filmOrigin = `${new URL(filmUrl).origin}/`;
+    } catch (_) {}
+  }
+
   try {
-    let manifestUrl = null;
-    let iframeUrl = null;
-    let usedPlayer = null;
     let extractedResult = null;
+    let usedPlayer = null;
 
     for (const playerName of uniquePlayers) {
       try {
@@ -206,72 +222,22 @@ app.get("/api/extract-stream", async (req, res) => {
           playerName,
           filmUrl,
           partKey || "",
+          ajaxUrl || "",
         );
         if (!iframe) continue;
 
-        const playerBuf = await fetchBuffer(iframe, {
-          Referer: "https://www.fullhdfilmizle.mom/",
-        });
-        const playerHtml = playerBuf.toString("utf-8");
-        const extracted = extractManifestFromHtml(playerHtml, iframe);
-
-        if (extracted) {
-          let workingUrl = null;
-          if (extracted.candidateUrls.length > 1) {
-            for (const candidate of extracted.candidateUrls) {
-              const ok = await checkUrlReachable(candidate, iframe);
-              if (ok) {
-                workingUrl = candidate;
-                break;
-              }
-            }
-          }
-          manifestUrl = workingUrl || extracted.manifestUrl;
-          iframeUrl = iframe;
+        const streamInfo = await extractStreamFromIframe(iframe, filmOrigin);
+        if (streamInfo && streamInfo.manifestUrl) {
+          extractedResult = streamInfo;
           usedPlayer = playerName;
-          extractedResult = extracted;
           break;
-        }
-
-        const nestedIframeM = playerHtml.match(
-          /<iframe[^>]+src=["']([^"']+)["']/i,
-        );
-        if (nestedIframeM) {
-          try {
-            const nestedUrl = nestedIframeM[1].startsWith("http")
-              ? nestedIframeM[1]
-              : new URL(nestedIframeM[1], iframe).toString();
-            const nestedBuf = await fetchBuffer(nestedUrl, { Referer: iframe });
-            const nestedHtml = nestedBuf.toString("utf-8");
-            const nestedExtracted = extractManifestFromHtml(
-              nestedHtml,
-              nestedUrl,
-            );
-            if (nestedExtracted) {
-              let workingUrl = null;
-              if (nestedExtracted.candidateUrls.length > 1) {
-                for (const candidate of nestedExtracted.candidateUrls) {
-                  const ok = await checkUrlReachable(candidate, nestedUrl);
-                  if (ok) {
-                    workingUrl = candidate;
-                    break;
-                  }
-                }
-              }
-              manifestUrl = workingUrl || nestedExtracted.manifestUrl;
-              iframeUrl = nestedUrl;
-              usedPlayer = playerName;
-              extractedResult = nestedExtracted;
-              break;
-            }
-          } catch (_) {}
         }
       } catch (_) {
         continue;
       }
     }
 
-    if (!manifestUrl || !iframeUrl) {
+    if (!extractedResult || !extractedResult.manifestUrl) {
       return res.status(422).json({
         success: false,
         error:
@@ -279,33 +245,72 @@ app.get("/api/extract-stream", async (req, res) => {
       });
     }
 
-    const parsedIframe = new URL(iframeUrl);
-    const streamReferer = `${parsedIframe.protocol}//${parsedIframe.host}/`;
     res.json({
       success: true,
-      manifestUrl,
-      iframeUrl,
-      streamReferer,
+      manifestUrl: extractedResult.manifestUrl,
+      iframeUrl: extractedResult.iframeUrl,
+      streamReferer: extractedResult.streamReferer,
       usedPlayer,
+      sp: extractedResult.sp || null,
+      spT: extractedResult.spT || null,
+      subtitles: extractedResult.subtitles || [],
       candidateUrls:
-        extractedResult && extractedResult.candidateUrls
+        extractedResult.candidateUrls && extractedResult.candidateUrls.length > 0
           ? extractedResult.candidateUrls
-          : [manifestUrl],
+          : [extractedResult.manifestUrl],
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Helper: parse media/segment playlist and return analysis data
-async function analyzePlaylistData(contentStr, playlistUrl, extraHeaders) {
+function parseHlsAttrLine(line) {
+  const attrs = {};
+  const re = /([A-Z0-9-]+)=("([^"]*)"|[^,]*)/g;
+  let m;
+  while ((m = re.exec(line)) !== null) {
+    attrs[m[1]] = m[3] !== undefined ? m[3] : m[2];
+  }
+  return attrs;
+}
+
+function buildRefererHeaders(referer, sp = null, spT = null) {
+  const headers = {};
+  if (referer) {
+    headers.Referer = referer;
+    try {
+      headers.Origin = new URL(referer).origin;
+    } catch (_) {}
+  }
+  if (sp && spT) {
+    headers["X-Sp"] = computeXSp(sp, spT);
+  }
+  return headers;
+}
+
+// Helper: parse media/segment playlist (supports AES-128, fake PNG strip, XOR, raw TS)
+async function analyzePlaylistData(contentStr, playlistUrl, makeManifestHeaders, segmentHeaders) {
   const lines = contentStr.split("\n");
   const segments = [];
   const baseUrl = new URL(playlistUrl);
+  let mediaSequence = 0;
+  let keyInfo = null;
 
   for (let line of lines) {
     line = line.trim();
-    if (line && !line.startsWith("#")) {
+    if (!line) continue;
+    if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+      const seqVal = parseInt(line.split(":")[1], 10);
+      if (Number.isFinite(seqVal)) mediaSequence = seqVal;
+    } else if (line.startsWith("#EXT-X-KEY:") && !keyInfo) {
+      const attrs = parseHlsAttrLine(line.slice("#EXT-X-KEY:".length));
+      if (attrs.METHOD && attrs.METHOD.toUpperCase() === "AES-128" && attrs.URI) {
+        keyInfo = {
+          uri: new URL(attrs.URI, baseUrl).toString(),
+          iv: attrs.IV ? attrs.IV.replace(/^0x/i, "") : "",
+        };
+      }
+    } else if (!line.startsWith("#")) {
       const resolvedUrl = new URL(line, baseUrl).toString();
       segments.push(resolvedUrl);
     }
@@ -317,12 +322,13 @@ async function analyzePlaylistData(contentStr, playlistUrl, extraHeaders) {
       isPlaylist: true,
       totalSegments: 0,
       segments: [],
+      mediaSequence,
       error: "M3U8 çalma listesinde segment bulunamadı.",
     };
   }
 
   const firstSegUrl = segments[0];
-  const segBuffer = await fetchBuffer(firstSegUrl, extraHeaders);
+  const segBuffer = await fetchBuffer(firstSegUrl, segmentHeaders);
   const firstBytesHex = segBuffer
     .slice(0, 16)
     .toString("hex")
@@ -333,36 +339,68 @@ async function analyzePlaylistData(contentStr, playlistUrl, extraHeaders) {
     method: "none",
     confidence: "low",
     details: "Bilinmeyen format",
+    mediaSequence,
   };
-  const cleanTsOffset = detectTsOffset(segBuffer);
-  if (cleanTsOffset === 0) {
-    suggestion = {
-      method: "none",
-      confidence: "high",
-      details: "Doğrudan geçerli TS formatı.",
-    };
-  } else if (cleanTsOffset > 0) {
-    suggestion = {
-      method: "strip",
-      stripBytes: cleanTsOffset,
-      confidence: "high",
-      details: `İlk ${cleanTsOffset} byte sahte PNG/meta verisi içeriyor, sonrasında TS formatı başlıyor.`,
-    };
-  } else {
-    const xorKey = detectXorKey(segBuffer);
-    if (xorKey !== -1) {
+
+  if (keyInfo) {
+    try {
+      const keyBuf = await fetchBuffer(keyInfo.uri, makeManifestHeaders());
+      const keyHex = keyBuf.toString("hex");
+      const testDec = applyDecryption(segBuffer, "aes-128", {
+        key: keyHex,
+        iv: keyInfo.iv,
+        mediaSequence,
+        segmentIndex: 0,
+      });
+      const decOffset = detectTsOffset(testDec);
       suggestion = {
-        method: "xor",
-        key: `0x${xorKey.toString(16).padStart(2, "0")}`,
-        confidence: "high",
-        details: `Tek byte XOR şifreleme tespit edildi. Anahtar: 0x${xorKey.toString(16).toUpperCase()}`,
+        method: "aes-128",
+        key: keyHex,
+        iv: keyInfo.iv,
+        mediaSequence,
+        confidence: decOffset >= 0 ? "high" : "medium",
+        details:
+          decOffset >= 0
+            ? "AES-128 HLS şifrelemesi tespit edildi ve anahtar doğrulandı."
+            : "AES-128 HLS şifrelemesi tespit edildi.",
       };
+    } catch (keyErr) {
+      throw new Error(`AES-128 anahtarı alınamadı: ${keyErr.message}`);
+    }
+  } else {
+    const cleanTsOffset = detectTsOffset(segBuffer);
+    if (cleanTsOffset === 0) {
+      suggestion = {
+        method: "none",
+        confidence: "high",
+        details: "Doğrudan geçerli TS formatı.",
+        mediaSequence,
+      };
+    } else if (cleanTsOffset > 0) {
+      suggestion = {
+        method: "strip",
+        stripBytes: cleanTsOffset,
+        confidence: "high",
+        details: `İlk ${cleanTsOffset} byte sahte PNG/meta verisi içeriyor, sonrasında TS formatı başlıyor.`,
+        mediaSequence,
+      };
+    } else {
+      const xorKey = detectXorKey(segBuffer);
+      if (xorKey !== -1) {
+        suggestion = {
+          method: "xor",
+          key: `0x${xorKey.toString(16).padStart(2, "0")}`,
+          confidence: "high",
+          details: `Tek byte XOR şifreleme tespit edildi. Anahtar: 0x${xorKey.toString(16).toUpperCase()}`,
+          mediaSequence,
+        };
+      }
     }
   }
 
   const estimatedSize = await estimateSegmentsSize(
     segments,
-    extraHeaders,
+    segmentHeaders,
     segBuffer.length,
   );
 
@@ -371,6 +409,7 @@ async function analyzePlaylistData(contentStr, playlistUrl, extraHeaders) {
     isPlaylist: true,
     totalSegments: segments.length,
     segments,
+    mediaSequence,
     size: segBuffer.length,
     estimatedSize,
     firstBytesHex,
@@ -379,29 +418,20 @@ async function analyzePlaylistData(contentStr, playlistUrl, extraHeaders) {
   };
 }
 
-async function parseMediaPlaylist(contentStr, playlistUrl, res, extraHeaders) {
-  try {
-    const data = await analyzePlaylistData(contentStr, playlistUrl, extraHeaders);
-    res.json(data);
-  } catch (err) {
-    res.status(500).json({
-      success: false,
-      error: `Segment analizi hatası: ${err.message}`,
-    });
-  }
-}
-
-// Unified Analyze Endpoint: Auto detects if the URL is a playlist or a direct segment
+// Unified Analyze Endpoint: Auto detects master/media playlist, AES-128, separate audio tracks, or direct segment
 app.get("/api/analyze", async (req, res) => {
-  const { url, referer, quality } = req.query;
+  const { url, referer, quality, audioUrl, audioLang, sp, spT } = req.query;
   if (!url) {
     return res.status(400).json({ error: "URL parametresi gerekli." });
   }
 
-  const extraHeaders = referer ? { Referer: referer } : {};
+  const spVal = sp ? String(sp) : null;
+  const spTVal = spT ? Number(spT) : null;
+  const makeManifestHeaders = () => buildRefererHeaders(referer, spVal, spTVal);
+  const segmentHeaders = buildRefererHeaders(referer, null, null);
 
   try {
-    const buffer = await fetchBuffer(url, extraHeaders);
+    const buffer = await fetchBuffer(url, makeManifestHeaders());
     const contentStr = buffer.toString("utf-8").trim();
 
     if (contentStr.startsWith("#EXTM3U")) {
@@ -413,20 +443,29 @@ app.get("/api/analyze", async (req, res) => {
         let bestPlaylistUrl = null;
         let maxResolution = 0;
         let matchedQualityUrl = null;
+        let selectedAudioGroupId = null;
+        let bestAudioGroupId = null;
+        const audioTracks = [];
 
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i].trim();
-          if (line.startsWith("#EXT-X-STREAM-INF")) {
-            const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
-            let width = 0;
-            let height = 0;
-            if (resMatch) {
-              width = parseInt(resMatch[1], 10);
-              height = parseInt(resMatch[2], 10);
+          if (line.startsWith("#EXT-X-MEDIA:") && line.includes("TYPE=AUDIO")) {
+            const attrs = parseHlsAttrLine(line.slice("#EXT-X-MEDIA:".length));
+            if (attrs.URI) {
+              audioTracks.push({
+                groupId: attrs["GROUP-ID"] || "",
+                name: attrs.NAME || "",
+                language: (attrs.LANGUAGE || "").toLowerCase(),
+                isDefault: attrs.DEFAULT === "YES",
+                uri: new URL(attrs.URI, baseUrl).toString(),
+              });
             }
-
-            const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
-            let bw = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+          } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
+            const attrs = parseHlsAttrLine(line.slice("#EXT-X-STREAM-INF:".length));
+            const resMatch = (attrs.RESOLUTION || "").match(/(\d+)x(\d+)/i);
+            const width = resMatch ? parseInt(resMatch[1], 10) : 0;
+            const height = resMatch ? parseInt(resMatch[2], 10) : 0;
+            const bw = attrs.BANDWIDTH ? parseInt(attrs.BANDWIDTH, 10) : 0;
 
             let nextLineUrl = null;
             for (let j = i + 1; j < lines.length; j++) {
@@ -443,34 +482,110 @@ app.get("/api/analyze", async (req, res) => {
 
               if (quality && height > 0 && `${height}p` === quality) {
                 matchedQualityUrl = currentUrl;
+                selectedAudioGroupId = attrs.AUDIO || null;
               }
 
               if (score > maxResolution || !bestPlaylistUrl) {
                 maxResolution = score;
                 bestPlaylistUrl = currentUrl;
+                bestAudioGroupId = attrs.AUDIO || null;
               }
             }
           }
         }
 
         const finalPlaylistUrl = matchedQualityUrl || bestPlaylistUrl;
+        const activeGroupId = matchedQualityUrl ? selectedAudioGroupId : bestAudioGroupId;
+
+        let chosenAudioUrl = audioUrl || null;
+        if (!chosenAudioUrl && audioTracks.length > 0) {
+          const groupTracks = activeGroupId
+            ? audioTracks.filter((t) => !t.groupId || t.groupId === activeGroupId)
+            : audioTracks;
+          const pool = groupTracks.length > 0 ? groupTracks : audioTracks;
+
+          let picked = null;
+          if (audioLang) {
+            const target = String(audioLang).toLowerCase();
+            picked = pool.find(
+              (t) => t.language === target || t.language.startsWith(target.slice(0, 2)),
+            );
+          }
+          if (!picked) {
+            picked =
+              pool.find((t) => t.isDefault) ||
+              pool.find((t) => t.language === "tur" || t.language === "tr") ||
+              pool[0];
+          }
+          chosenAudioUrl = picked ? picked.uri : null;
+        }
 
         if (finalPlaylistUrl) {
           console.log(
-            `Master playlist algılandı. Seçilen kalite playlist: ${finalPlaylistUrl}`
+            `Master playlist algılandı. Video: ${finalPlaylistUrl}${chosenAudioUrl ? ` | Ses: ${chosenAudioUrl}` : ""}`,
           );
-          const subBuffer = await fetchBuffer(finalPlaylistUrl, extraHeaders);
+          const subBuffer = await fetchBuffer(finalPlaylistUrl, makeManifestHeaders());
           const subContentStr = subBuffer.toString("utf-8").trim();
-          return parseMediaPlaylist(
+          const videoData = await analyzePlaylistData(
             subContentStr,
             finalPlaylistUrl,
-            res,
-            extraHeaders,
+            makeManifestHeaders,
+            segmentHeaders,
           );
+
+          if (chosenAudioUrl && videoData.segments && videoData.segments.length > 0) {
+            const audBuffer = await fetchBuffer(chosenAudioUrl, makeManifestHeaders());
+            const audContentStr = audBuffer.toString("utf-8").trim();
+            const audioData = await analyzePlaylistData(
+              audContentStr,
+              chosenAudioUrl,
+              makeManifestHeaders,
+              segmentHeaders,
+            );
+            videoData.audioSegments = audioData.segments || [];
+            videoData.audioSuggestion = audioData.suggestion || null;
+            videoData.audioMediaSequence = audioData.mediaSequence || 0;
+            videoData.audioTracks = audioTracks.map((t) => ({
+              name: t.name,
+              language: t.language,
+              isDefault: t.isDefault,
+              uri: t.uri,
+            }));
+            if (videoData.estimatedSize && audioData.estimatedSize && audioData.estimatedSize.bytes) {
+              videoData.estimatedSize.bytes += audioData.estimatedSize.bytes;
+            }
+          }
+
+          return res.json(videoData);
         }
       }
 
-      return parseMediaPlaylist(contentStr, url, res, extraHeaders);
+      // Direct media playlist (may also have explicit separate audioUrl passed from seriesModal)
+      const videoData = await analyzePlaylistData(
+        contentStr,
+        url,
+        makeManifestHeaders,
+        segmentHeaders,
+      );
+
+      if (audioUrl && videoData.segments && videoData.segments.length > 0) {
+        const audBuffer = await fetchBuffer(audioUrl, makeManifestHeaders());
+        const audContentStr = audBuffer.toString("utf-8").trim();
+        const audioData = await analyzePlaylistData(
+          audContentStr,
+          audioUrl,
+          makeManifestHeaders,
+          segmentHeaders,
+        );
+        videoData.audioSegments = audioData.segments || [];
+        videoData.audioSuggestion = audioData.suggestion || null;
+        videoData.audioMediaSequence = audioData.mediaSequence || 0;
+        if (videoData.estimatedSize && audioData.estimatedSize && audioData.estimatedSize.bytes) {
+          videoData.estimatedSize.bytes += audioData.estimatedSize.bytes;
+        }
+      }
+
+      return res.json(videoData);
     } else {
       // It's a direct segment!
       const firstBytesHex = buffer
@@ -539,6 +654,13 @@ app.post("/api/download", (req, res) => {
     key,
     iv,
     stripBytes,
+    mediaSequence,
+    audioUrls,
+    audioMethod,
+    audioKey,
+    audioIv,
+    audioStripBytes,
+    audioMediaSequence,
     concurrency,
     outputName,
     referer,
@@ -549,8 +671,9 @@ app.post("/api/download", (req, res) => {
     return res.status(400).json({ error: "İndirilecek URL listesi geçersiz." });
   }
 
+  const safeAudioUrls = Array.isArray(audioUrls) ? audioUrls : [];
   const taskId = crypto.randomUUID();
-  const taskOutputName = outputName || `video_${Date.now()}.ts`;
+  const taskOutputName = outputName || `video_${Date.now()}.mp4`;
 
   const downloadsDir = appSettings.downloadsDir;
   if (!fs.existsSync(downloadsDir)) {
@@ -561,7 +684,7 @@ app.post("/api/download", (req, res) => {
 
   const taskState = {
     id: taskId,
-    total: urls.length,
+    total: urls.length + safeAudioUrls.length,
     completed: 0,
     failed: 0,
     status: "waiting",
@@ -584,7 +707,16 @@ app.post("/api/download", (req, res) => {
       key,
       iv,
       stripBytes,
-      concurrency: concurrency || appSettings.maxConcurrency || 5,
+      mediaSequence: mediaSequence || 0,
+      audioUrls: safeAudioUrls,
+      audioDecryption: {
+        method: audioMethod || "none",
+        key: audioKey || "",
+        iv: audioIv || "",
+        stripBytes: audioStripBytes || 0,
+        mediaSequence: audioMediaSequence || 0,
+      },
+      concurrency: concurrency || appSettings.maxConcurrency || 16,
       referer,
       candidateHosts,
       subtitles,
@@ -594,13 +726,15 @@ app.post("/api/download", (req, res) => {
   processTaskQueue();
 });
 
-// ─── DIZIYOU SERIES DETAILS & VIDEO EXTRACTION ENDPOINTS ───────────────────
+// ─── SERIES DETAILS & VIDEO EXTRACTION ENDPOINTS (DiziBal primary, DiziYou fallback) ──
 
 app.get("/api/series-detail", async (req, res) => {
   const { url } = req.query;
   if (!url) return res.status(400).json({ error: "Dizi URL'si gerekli." });
   try {
-    const seasons = await getSeriesDetail(url);
+    const seasons = String(url).includes("diziyou.")
+      ? await getDiziyouSeriesDetail(url)
+      : await getDizibalSeriesDetail(url);
     res.json({ success: true, seasons });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -612,7 +746,9 @@ app.get("/api/extract-series-video", async (req, res) => {
   if (!url) return res.status(400).json({ error: "Bölüm URL'si gerekli." });
 
   try {
-    const streams = await extractSeriesVideo(url);
+    const streams = String(url).includes("diziyou.")
+      ? await extractDiziyouSeriesVideo(url)
+      : await extractDizibalSeriesVideo(url);
     res.json({ success: true, streams });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

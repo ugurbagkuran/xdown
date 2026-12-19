@@ -1,15 +1,17 @@
-import { apiGetSeriesDetail, apiExtractSeriesVideo } from "../services/api.js";
+import { apiGetSeriesDetail, apiExtractSeriesVideo, apiCancelTask, apiQueueEpisodes } from "../services/api.js";
 import { 
   autoDownloadFilm, 
   escapeHtml, 
   downloadTasksByUrl, 
   episodeDownloadTasksByEpisodeUrl, 
-  bindTaskToEpisodeItem 
+  bindTaskToEpisodeItem,
+  syncBackgroundTasksFromServer
 } from "./downloadManager.js";
 
 // DOM Elements
 let elSeriesModal, elModalSeriesTitle, elBtnCloseModal, elModalSeasonsBar,
-    elModalEpisodesList, elBulkDownloadPanel, elBulkLang, elBulkQuality, elBtnBulkDownload;
+    elModalEpisodesList, elBulkDownloadPanel, elBulkLang, elBulkQuality,
+    elBtnBulkDownload, elBtnSelectedDownload;
 
 const episodeDetailsCache = new Map();
 let activeSeasonEpisodes = [];
@@ -26,6 +28,7 @@ function getElements() {
   elBulkLang = document.getElementById("bulk-lang");
   elBulkQuality = document.getElementById("bulk-quality");
   elBtnBulkDownload = document.getElementById("btn-bulk-download");
+  elBtnSelectedDownload = document.getElementById("btn-selected-download");
 }
 
 function getTaskByEpisodeUrl(episodeUrl) {
@@ -168,6 +171,7 @@ function renderEpisodes(episodes) {
     return `
       <div class="episode-row" data-ep-url="${ep.url}">
         <div class="episode-progress-overlay absolute left-0 top-0 bottom-0 pointer-events-none transition-all duration-300" style="width: ${progressPct}%; background: rgba(255, 110, 64, 0.15)"></div>
+        <input type="checkbox" class="ep-select-checkbox w-4 h-4 rounded border-outline bg-surface-container-low text-primary-container focus:ring-primary-container shrink-0 cursor-pointer" title="Toplu indirmek için seç" />
         <div class="episode-title">
           <div class="ep-num">${ep.season}. Sezon ${ep.episode}. Bölüm</div>
           ${extraName ? `<div class="ep-name" title="${escapeHtml(extraName)}">${escapeHtml(extraName)}</div>` : `<div class="ep-name text-on-surface-variant/40 font-mono text-[10px]">Bölüm ${ep.episode}</div>`}
@@ -245,8 +249,9 @@ function renderEpisodes(episodes) {
           row,
           ep.url,
           quality.resolution,
-          "https://www.diziyou.one/",
-          onProgressRefreshCallback
+          quality.referer || stream.referer || "https://dizibal.org/",
+          onProgressRefreshCallback,
+          { audioUrl: quality.audioUrl || stream.audioUrl || null },
         );
       } catch (err) {
         alert("Bölüm indirme başlatılamadı: " + err.message);
@@ -305,6 +310,90 @@ function getEpisodeQuality(streams, lang, quality) {
   );
 }
 
+async function queueEpisodeBatch(episodes, lang, quality, triggerBtn, idleLabel) {
+  if (!episodes || episodes.length === 0) {
+    alert("Önce indirilecek bölümleri seçin.");
+    return;
+  }
+  const confirmText = `${episodes.length} bölümün (${lang} - ${quality}) sunucu arka plan kuyruğuna eklenmesini onaylıyor musunuz? Tarayıcıyı kapatsanız bile indirme devam eder.`;
+  if (!confirm(confirmText)) return;
+
+  triggerBtn.disabled = true;
+  triggerBtn.textContent = "kuyruğa ekleniyor...";
+
+  try {
+    const serverRes = await apiQueueEpisodes({
+      seriesTitle: currentSeriesTitle || "Dizi",
+      episodes: episodes.map((ep) => ({
+        url: ep.url,
+        season: ep.season,
+        episode: ep.episode,
+        name: ep.name || "",
+      })),
+      lang,
+      quality,
+    });
+
+    if (serverRes && serverRes.success) {
+      await syncBackgroundTasksFromServer();
+      const dmPanel = document.getElementById("download-manager-panel");
+      if (dmPanel) dmPanel.classList.remove("hidden");
+      return;
+    }
+    if (!serverRes || !serverRes.unsupported) {
+      throw new Error((serverRes && serverRes.error) || "Bölümler kuyruğa eklenemedi.");
+    }
+  } catch (err) {
+    if (!String(err.message || "").includes("404")) {
+      alert("Toplu kuyruk hatası: " + err.message);
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = idleLabel;
+      return;
+    }
+  }
+
+  // Fallback for legacy Node server without /api/queue-episodes
+  for (const ep of episodes) {
+    const task = getTaskByEpisodeUrl(ep.url);
+    if (task && (task.status === "running" || task.status === "waiting" || task.status === "preparing")) {
+      continue;
+    }
+    try {
+      const row = elModalEpisodesList.querySelector(`[data-ep-url="${ep.url}"]`);
+      let details = episodeDetailsCache.get(ep.url);
+      if (!details) {
+        details = await apiExtractSeriesVideo(ep.url);
+        if (details.success) {
+          episodeDetailsCache.set(ep.url, details);
+        }
+      }
+      if (details && details.success) {
+        const stream = details.streams.find((s) => s.name === lang) || details.streams[0];
+        const q = getEpisodeQuality(details.streams, lang, quality);
+        if (q) {
+          const sNum = String(ep.season).padStart(2, "0");
+          const eNum = String(ep.episode).padStart(2, "0");
+          const epFileName = `${currentSeriesTitle || "Dizi"} - S${sNum}E${eNum}.mp4`;
+          await autoDownloadFilm(
+            q.m3u8Url,
+            epFileName,
+            stream.subtitles || [],
+            row,
+            ep.url,
+            q.resolution,
+            q.referer || stream.referer || "https://dizibal.org/",
+            onProgressRefreshCallback,
+            { audioUrl: q.audioUrl || stream.audioUrl || null },
+          );
+        }
+      }
+    } catch (_) {}
+  }
+
+  triggerBtn.disabled = false;
+  triggerBtn.textContent = idleLabel;
+}
+
 export function initSeriesModalEvents() {
   getElements();
 
@@ -314,60 +403,27 @@ export function initSeriesModalEvents() {
     });
   }
 
+  if (elBtnSelectedDownload) {
+    elBtnSelectedDownload.addEventListener("click", async () => {
+      const selectedUrls = new Set();
+      elModalEpisodesList.querySelectorAll(".episode-row").forEach((row) => {
+        const cb = row.querySelector(".ep-select-checkbox");
+        if (cb && cb.checked && row.dataset.epUrl) {
+          selectedUrls.add(row.dataset.epUrl);
+        }
+      });
+      const chosen = activeSeasonEpisodes.filter((ep) => selectedUrls.has(ep.url));
+      await queueEpisodeBatch(chosen, elBulkLang.value, elBulkQuality.value, elBtnSelectedDownload, "seçilenleri_indir.");
+      elBtnSelectedDownload.disabled = false;
+      elBtnSelectedDownload.textContent = "seçilenleri_indir.";
+    });
+  }
+
   if (elBtnBulkDownload) {
     elBtnBulkDownload.addEventListener("click", async () => {
-      const lang = elBulkLang.value;
-      const quality = elBulkQuality.value;
-      
-      const confirmText = `${activeSeasonEpisodes.length} bölümün (${lang} - ${quality}) indirme sırasına eklenmesini onaylıyor musunuz?`;
-      if (!confirm(confirmText)) return;
-
-      elBtnBulkDownload.disabled = true;
-      elBtnBulkDownload.textContent = "başlatılıyor...";
-
-      for (const ep of activeSeasonEpisodes) {
-        const task = getTaskByEpisodeUrl(ep.url);
-        if (task && (task.status === "running" || task.status === "waiting" || task.status === "preparing")) {
-          continue; // Zaten indirilenleri atla
-        }
-
-        try {
-          const row = elModalEpisodesList.querySelector(`[data-ep-url="${ep.url}"]`);
-          
-          let details = episodeDetailsCache.get(ep.url);
-          if (!details) {
-            details = await apiExtractSeriesVideo(ep.url);
-            if (details.success) {
-              episodeDetailsCache.set(ep.url, details);
-            }
-          }
-
-          if (details && details.success) {
-            const stream = details.streams.find(s => s.name === lang) || details.streams[0];
-            const q = getEpisodeQuality(details.streams, lang, quality);
-            
-            if (q) {
-              const sNum = String(ep.season).padStart(2, "0");
-              const eNum = String(ep.episode).padStart(2, "0");
-              const epFileName = `${currentSeriesTitle || "Dizi"} - S${sNum}E${eNum}.mp4`;
-
-              await autoDownloadFilm(
-                q.m3u8Url,
-                epFileName,
-                stream.subtitles || [],
-                row,
-                ep.url,
-                q.resolution,
-                "https://www.diziyou.one/",
-                onProgressRefreshCallback
-              );
-            }
-          }
-        } catch (_) {}
-      }
-
+      await queueEpisodeBatch(activeSeasonEpisodes, elBulkLang.value, elBulkQuality.value, elBtnBulkDownload, "tüm_sezonu_indir.");
       elBtnBulkDownload.disabled = false;
-      elBtnBulkDownload.textContent = "sezonu_indir.";
+      elBtnBulkDownload.textContent = "tüm_sezonu_indir.";
     });
   }
 }

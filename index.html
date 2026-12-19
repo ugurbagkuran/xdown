@@ -4,6 +4,8 @@
     <meta charset="utf-8"/>
     <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
     <title>xdown. // library_canvas</title>
+    <link rel="manifest" href="/manifest.json"/>
+    <meta name="theme-color" content="#0c0c0c"/>
     <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
     <link href="https://fonts.googleapis.com" rel="preconnect"/>
     <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
@@ -262,10 +264,13 @@
                         <div class="flex flex-col gap-2">
                             <label for="settings-concurrency" class="font-mono text-xs text-on-surface-variant">maks_eşzamanlı_indirme:</label>
                             <select id="settings-concurrency" class="h-11 bg-surface-container-low border border-outline rounded-xl px-4 text-xs text-on-surface outline-none">
-                                <option value="2">2 segment (Yavaş bağlantılar)</option>
-                                <option value="5" selected>5 segment (Normal - Önerilen)</option>
-                                <option value="10">10 segment (Hızlı bağlantılar)</option>
-                                <option value="15">15 segment (Çok hızlı bağlantılar)</option>
+                                <option value="4">4 segment (Yavaş bağlantılar)</option>
+                                <option value="5">5 segment (Düşük - Eski varsayılan)</option>
+                                <option value="8">8 segment (Dengeli)</option>
+                                <option value="12">12 segment (Hızlı)</option>
+                                <option value="16" selected>16 segment (Önerilen)</option>
+                                <option value="24">24 segment (Çok hızlı)</option>
+                                <option value="32">32 segment (Maksimum / Sunucu)</option>
                             </select>
                         </div>
 
@@ -283,7 +288,39 @@
                         </div>
                     </div>
 
-                    <!-- 4. Bildirim Tercihi -->
+                    <!-- 4. Eşzamanlı Görev & Bulut Transfer Ayarları -->
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6 border-t border-outline/20 pt-6">
+                        <div class="flex flex-col gap-2">
+                            <label for="settings-concurrent-tasks" class="font-mono text-xs text-on-surface-variant">maks_eşzamanlı_görev (bölüm):</label>
+                            <select id="settings-concurrent-tasks" class="h-11 bg-surface-container-low border border-outline rounded-xl px-4 text-xs text-on-surface outline-none">
+                                <option value="1">1 görev (Tek tek)</option>
+                                <option value="2">2 görev</option>
+                                <option value="3">3 görev</option>
+                                <option value="4" selected>4 görev (Önerilen - 1 GB RAM)</option>
+                                <option value="6">6 görev</option>
+                                <option value="8">8 görev</option>
+                                <option value="10">10 görev (Maksimum)</option>
+                            </select>
+                        </div>
+
+                        <div class="flex flex-col gap-2">
+                            <label for="settings-transfer-provider" class="font-mono text-xs text-on-surface-variant">transfer_servisi:</label>
+                            <select id="settings-transfer-provider" class="h-11 bg-surface-container-low border border-outline rounded-xl px-4 text-xs text-on-surface outline-none">
+                                <option value="gofile" selected>Gofile.io (Önerilen)</option>
+                                <option value="buzzheavier">Buzzheavier</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="flex items-center gap-3 border-t border-outline/20 pt-6">
+                        <input type="checkbox" id="settings-auto-transfer" class="w-4 h-4 bg-surface-container-low border border-outline rounded text-primary-container focus:ring-primary-container cursor-pointer"/>
+                        <div class="flex flex-col">
+                            <label for="settings-auto-transfer" class="font-mono text-xs text-on-surface-variant cursor-pointer">indirme_bitince_otomatik_transfer_linki_oluştur.</label>
+                            <span class="text-[9px] text-on-surface-variant/50">Biten dosyalar RAM kullanmadan stream edilerek seçili servise yüklenir ve hazır link kütüphanede saklanır.</span>
+                        </div>
+                    </div>
+
+                    <!-- 5. Bildirim Tercihi -->
                     <div class="flex items-center gap-3 border-t border-outline/20 pt-6">
                         <input type="checkbox" id="settings-notifications" class="w-4 h-4 bg-surface-container-low border border-outline rounded text-primary-container focus:ring-primary-container cursor-pointer"/>
                         <div class="flex flex-col">
@@ -337,9 +374,14 @@
                             <select id="bulk-quality" class="bg-surface-container border border-outline rounded-lg px-3 py-1.5 text-xs text-on-surface outline-none focus:border-primary-container">
                             </select>
                         </div>
-                        <button id="btn-bulk-download" class="ml-auto px-5 py-2 bg-primary-container text-black font-bold rounded-full text-xs hover:bg-primary-fixed transition-colors flex items-center gap-1.5">
-                            <span class="material-symbols-outlined text-[16px]">folder_zip</span> tüm_sezonu_indir.
-                        </button>
+                        <div class="ml-auto flex flex-wrap gap-2">
+                            <button id="btn-selected-download" class="px-4 py-2 bg-surface-container border border-primary-container/60 text-primary-container font-bold rounded-full text-xs hover:bg-primary-container hover:text-black transition-colors flex items-center gap-1.5">
+                                <span class="material-symbols-outlined text-[16px]">checklist</span> seçilenleri_indir.
+                            </button>
+                            <button id="btn-bulk-download" class="px-5 py-2 bg-primary-container text-black font-bold rounded-full text-xs hover:bg-primary-fixed transition-colors flex items-center gap-1.5">
+                                <span class="material-symbols-outlined text-[16px]">folder_zip</span> tüm_sezonu_indir.
+                            </button>
+                        </div>
                     </div>
                 </div>
 

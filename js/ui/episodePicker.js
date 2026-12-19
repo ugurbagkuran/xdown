@@ -1,5 +1,5 @@
 import { escapeHtml } from "./downloadManager.js";
-import { apiDeleteFile, apiOpenFolder } from "../services/api.js";
+import { apiDeleteFile, apiOpenFolder, apiUploadTransfer, apiGetTransferStatus } from "../services/api.js";
 
 let pickerEl = null;
 
@@ -124,16 +124,23 @@ function renderEpisodesForSeason(seriesKey, seasonNum, episodes, onPlayEpisode) 
     // İzlenme yüzdesi
     const isWatched = dur > 0 && (dur - pos < 30 || pos >= dur * 0.9);
 
+    const transferUrl = ep.transfer && ep.transfer.url ? ep.transfer.url : "";
     return `
-      <div class="episode-list-row ${isWatched ? "watched" : ""}" data-file="${encodeURIComponent(ep.name)}">
+      <div class="episode-list-row ${isWatched ? "watched" : ""}" data-file="${encodeURIComponent(ep.name)}" data-transfer-url="${escapeHtml(transferUrl)}">
         <div class="episode-row-left">
           <div class="episode-row-num font-mono">Bölüm ${ep.episode}</div>
           <div class="episode-row-info">
             <div class="episode-row-title truncate" title="${escapeHtml(ep.title)}">${escapeHtml(ep.title || `${ep.season}. Sezon ${ep.episode}. Bölüm`)}</div>
-            <div class="episode-row-meta font-mono">${ep.sizeStr}</div>
+            <div class="episode-row-meta font-mono">${ep.sizeStr}${transferUrl ? ' • <span class="text-emerald-400">Transfer Hazır</span>' : ""}</div>
           </div>
         </div>
         <div class="episode-row-actions">
+          <a class="btn-episode-action btn-ep-device-dl" href="/api/download-file?file=${encodeURIComponent(ep.name)}" download="${escapeHtml(ep.name)}" title="Cihaza İndir">
+            <span class="material-symbols-outlined text-[15px]">download</span>
+          </a>
+          <button class="btn-episode-action btn-ep-transfer ${transferUrl ? "text-emerald-400" : ""}" title="${transferUrl ? "Hazır Transfer Linkini Aç" : "Gofile / Buzzheavier'a Yükle"}">
+            <span class="material-symbols-outlined text-[15px]">${transferUrl ? "cloud_done" : "cloud_upload"}</span>
+          </button>
           <button class="btn-episode-action btn-ep-folder" title="Klasörde Göster">
             <span class="material-symbols-outlined text-[15px]">folder_open</span>
           </button>
@@ -154,9 +161,68 @@ function renderEpisodesForSeason(seriesKey, seasonNum, episodes, onPlayEpisode) 
   body.querySelectorAll(".episode-list-row").forEach(row => {
     const fileName = decodeURIComponent(row.dataset.file);
     const playBtn = row.querySelector(".btn-episode-play");
+    const deviceDlBtn = row.querySelector(".btn-ep-device-dl");
+    const transferBtn = row.querySelector(".btn-ep-transfer");
     const folderBtn = row.querySelector(".btn-ep-folder");
     const toggleWatchBtn = row.querySelector(".btn-ep-toggle-watch");
     const deleteBtn = row.querySelector(".btn-ep-delete");
+
+    if (deviceDlBtn) {
+      deviceDlBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+      });
+    }
+
+    if (transferBtn) {
+      transferBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const existingUrl = row.dataset.transferUrl;
+        if (existingUrl) {
+          window.open(existingUrl, "_blank", "noopener,noreferrer");
+          return;
+        }
+        transferBtn.disabled = true;
+        transferBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-[11px]"></i>';
+        try {
+          const res = await apiUploadTransfer(fileName);
+          if (!res || !res.success || !res.job) {
+            throw new Error((res && res.error) || "Transfer başlatılamadı.");
+          }
+          const jobId = res.job.id;
+          const poll = setInterval(async () => {
+            try {
+              const st = await apiGetTransferStatus(jobId);
+              if (!st || !st.success || !st.job) return;
+              if (st.job.status === "completed") {
+                clearInterval(poll);
+                if (st.job.url) {
+                  row.dataset.transferUrl = st.job.url;
+                  const targetEp = episodes.find(x => x.name === fileName);
+                  if (targetEp) targetEp.transfer = { url: st.job.url, provider: st.job.provider };
+                  transferBtn.disabled = false;
+                  transferBtn.classList.add("text-emerald-400");
+                  transferBtn.innerHTML = '<span class="material-symbols-outlined text-[15px]">cloud_done</span>';
+                  try { await navigator.clipboard.writeText(st.job.url); } catch (_) {}
+                  alert(`Transfer linki hazır (panoya kopyalandı):\n${st.job.url}`);
+                }
+                if (typeof window.refreshLibraryList === "function") {
+                  window.refreshLibraryList();
+                }
+              } else if (st.job.status === "error") {
+                clearInterval(poll);
+                alert("Transfer hatası: " + (st.job.error || "Bilinmeyen hata"));
+                transferBtn.disabled = false;
+                transferBtn.innerHTML = '<span class="material-symbols-outlined text-[15px]">cloud_upload</span>';
+              }
+            } catch (_) {}
+          }, 2000);
+        } catch (err) {
+          alert("Transfer hatası: " + err.message);
+          transferBtn.disabled = false;
+          transferBtn.innerHTML = '<span class="material-symbols-outlined text-[15px]">cloud_upload</span>';
+        }
+      });
+    }
 
     const playHandler = async () => {
       if (typeof onPlayEpisode !== "function") {
@@ -173,7 +239,7 @@ function renderEpisodesForSeason(seriesKey, seasonNum, episodes, onPlayEpisode) 
     };
 
     row.addEventListener("click", (e) => {
-      if (!e.target.closest("button")) {
+      if (!e.target.closest("button") && !e.target.closest("a")) {
         playHandler();
       }
     });

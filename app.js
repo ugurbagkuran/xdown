@@ -6,7 +6,8 @@ import {
   autoDownloadFilm, 
   registerDownloadsCallback, 
   updateDownloadCountBadge,
-  escapeHtml 
+  escapeHtml,
+  syncBackgroundTasksFromServer
 } from "./js/ui/downloadManager.js";
 import { 
   initSeriesModalEvents, 
@@ -27,7 +28,9 @@ import {
   apiDeleteFile, 
   apiDeleteSeries, 
   apiOpenFolder, 
-  apiGetStorageInfo 
+  apiGetStorageInfo,
+  apiUploadTransfer,
+  apiGetTransferStatus
 } from "./js/services/api.js";
 
 // DOM Elements
@@ -152,7 +155,7 @@ function renderFilmGrid(films) {
   elFilmGrid.innerHTML = films
     .map(
       (f) => `
-    <div class="film-card group flex flex-col gap-3 cursor-pointer" data-url="${f.url}" data-title="${f.title}">
+    <div class="film-card group flex flex-col gap-3 cursor-pointer" data-url="${escapeHtml(f.url)}" data-title="${escapeHtml(f.title)}">
       <div class="relative aspect-[2/3] rounded-xl overflow-hidden bg-surface-container border border-outline/50 group-hover:border-primary-container/50 transition-colors">
         <img class="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105" loading="lazy" referrerpolicy="no-referrer" src="${f.poster || ""}" alt="${escapeHtml(f.title)}" onerror="this.src='https://via.placeholder.com/320x480/111/555?text=NO+POSTER'">
         <div class="absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-background via-background/60 to-transparent"></div>
@@ -161,7 +164,7 @@ function renderFilmGrid(films) {
         </div>
       </div>
       <div class="flex flex-col px-1">
-        <h3 class="font-bold text-sm text-on-surface truncate group-hover:text-primary-container transition-colors">${f.title}</h3>
+        <h3 class="font-bold text-sm text-on-surface truncate group-hover:text-primary-container transition-colors">${escapeHtml(f.title)}</h3>
         <div class="flex justify-between items-center mt-1">
           <span class="font-mono text-xs text-on-surface-variant/70">${f.year || ""}</span>
           ${f.rating ? `
@@ -184,7 +187,7 @@ function renderFilmGrid(films) {
         // Doğrudan film indir/çöz
         const filmUrl = card.dataset.url;
         const filmTitle = card.dataset.title;
-        autoDownloadFilm(filmUrl, filmTitle + ".ts", [], null, null, null, null, renderLibrary);
+        autoDownloadFilm(filmUrl, filmTitle + ".mp4", [], null, null, null, null, renderLibrary);
       }
     });
   });
@@ -255,7 +258,8 @@ function buildSeriesLibraryIndex() {
         sizeStr: formatBytes(file.size),
         season: meta.season,
         episode: meta.episode,
-        title: `${meta.season}. Sezon ${meta.episode}. Bölüm`
+        title: `${meta.season}. Sezon ${meta.episode}. Bölüm`,
+        transfer: file.transfer || null,
       });
     }
   });
@@ -387,13 +391,20 @@ function renderLibraryGrid(files) {
       const progressPct = dur > 0 ? (pos / dur) * 100 : 0;
       const isWatched = progressPct >= 90 || (dur > 0 && dur - pos < 30);
 
+      const transferUrl = file.transfer && file.transfer.url ? file.transfer.url : "";
       gridItemsHtml.push({
         html: `
-          <div class="library-card group flex flex-col gap-3 cursor-pointer relative" data-file="${encodeURIComponent(file.name)}">
+          <div class="library-card group flex flex-col gap-3 cursor-pointer relative" data-file="${encodeURIComponent(file.name)}" data-transfer-url="${escapeHtml(transferUrl)}">
             <div class="relative aspect-[2/3] rounded-xl overflow-hidden bg-surface-container border border-outline/50 group-hover:border-primary-container/50 transition-colors">
               <img class="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105" src="/api/video-thumbnail?file=${encodeURIComponent(file.name)}" alt="" onerror="this.src='https://via.placeholder.com/320x480/111/555?text=${encodeURIComponent(file.name)}'">
               
               <div class="card-quick-actions">
+                <a class="card-action-btn btn-card-device-dl" href="/api/download-file?file=${encodeURIComponent(file.name)}" download="${escapeHtml(file.name)}" title="Cihaza İndir (Range / Devam Etmeli)">
+                  <span class="material-symbols-outlined text-[16px]">download</span>
+                </a>
+                <button class="card-action-btn btn-card-transfer ${transferUrl ? "text-emerald-400" : ""}" title="${transferUrl ? "Hazır Transfer Linkini Aç" : "Gofile / Buzzheavier'a Yükle"}">
+                  <span class="material-symbols-outlined text-[16px]">${transferUrl ? "cloud_done" : "cloud_upload"}</span>
+                </button>
                 <button class="card-action-btn btn-card-folder" title="Klasörde Göster">
                   <span class="material-symbols-outlined text-[16px]">folder_open</span>
                 </button>
@@ -411,10 +422,10 @@ function renderLibraryGrid(files) {
               ${progressPct > 0 ? `<div class="absolute bottom-0 left-0 h-1.5 bg-primary-container transition-all" style="width: ${progressPct}%"></div>` : ""}
             </div>
             <div class="flex flex-col px-1">
-              <h3 class="font-bold text-sm text-on-surface truncate group-hover:text-primary-container transition-colors">${file.name}</h3>
+              <h3 class="font-bold text-sm text-on-surface truncate group-hover:text-primary-container transition-colors">${escapeHtml(file.name)}</h3>
               <div class="flex justify-between items-center mt-1">
                 <span class="font-mono text-xs text-on-surface-variant/70">${formatBytes(file.size)}</span>
-                <span class="font-mono text-[10px] text-on-surface-variant/70">Film</span>
+                <span class="font-mono text-[10px] ${transferUrl ? "text-emerald-400" : "text-on-surface-variant/70"}">${transferUrl ? "Transfer Hazır" : "Film"}</span>
               </div>
             </div>
           </div>
@@ -476,6 +487,58 @@ function renderLibraryGrid(files) {
         } catch (err) {
           alert("Hata oluştu: " + err.message);
           btnDeleteSeries.disabled = false;
+        }
+      });
+    }
+
+    // 2.5 Cihaza indir & Transfer linki (Film)
+    const btnDeviceDl = card.querySelector(".btn-card-device-dl");
+    if (btnDeviceDl) {
+      btnDeviceDl.addEventListener("click", (e) => {
+        e.stopPropagation();
+      });
+    }
+
+    const btnTransfer = card.querySelector(".btn-card-transfer");
+    if (btnTransfer) {
+      btnTransfer.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const existingUrl = card.dataset.transferUrl;
+        if (existingUrl) {
+          window.open(existingUrl, "_blank", "noopener,noreferrer");
+          return;
+        }
+        btnTransfer.disabled = true;
+        btnTransfer.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-[12px]"></i>';
+        try {
+          const res = await apiUploadTransfer(fileName);
+          if (!res || !res.success || !res.job) {
+            throw new Error((res && res.error) || "Transfer başlatılamadı.");
+          }
+          const jobId = res.job.id;
+          const poll = setInterval(async () => {
+            try {
+              const st = await apiGetTransferStatus(jobId);
+              if (!st || !st.success || !st.job) return;
+              if (st.job.status === "completed") {
+                clearInterval(poll);
+                fetchDownloadsList();
+                if (st.job.url) {
+                  try { await navigator.clipboard.writeText(st.job.url); } catch (_) {}
+                  alert(`Transfer linki hazır (panoya kopyalandı):\n${st.job.url}`);
+                }
+              } else if (st.job.status === "error") {
+                clearInterval(poll);
+                alert("Transfer hatası: " + (st.job.error || "Bilinmeyen hata"));
+                btnTransfer.disabled = false;
+                btnTransfer.innerHTML = '<span class="material-symbols-outlined text-[16px]">cloud_upload</span>';
+              }
+            } catch (_) {}
+          }, 2000);
+        } catch (err) {
+          alert("Transfer hatası: " + err.message);
+          btnTransfer.disabled = false;
+          btnTransfer.innerHTML = '<span class="material-symbols-outlined text-[16px]">cloud_upload</span>';
         }
       });
     }
@@ -567,8 +630,9 @@ window.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Initial downloads fetch
+  // Initial downloads & server background queue sync
   fetchDownloadsList();
+  syncBackgroundTasksFromServer();
   
   // Mobile popover triggers
   const btnDmMobile = document.getElementById("btn-download-manager-mobile");

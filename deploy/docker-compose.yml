@@ -1,0 +1,22 @@
+services:
+  xdown:
+    build:
+      context: ..
+      dockerfile: rust-server/Dockerfile
+    container_name: xdown-server
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - DOWNLOADS_DIR=/data/downloads
+      - MAX_CONCURRENT_TASKS=4
+      - MAX_GLOBAL_CONNECTIONS=32
+      - AUTO_UPLOAD_TRANSFER=false
+      - TRANSFER_PROVIDER=gofile
+      # Guvenlik icin mutlaka sifre belirleyin:
+      - XDOWN_USER=ugur
+      - XDOWN_PASS=buraya_guclu_sifre_yaz
+    volumes:
+      - ./downloads:/data/downloads
+    mem_limit: 512m

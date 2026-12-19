@@ -8,18 +8,23 @@ export async function apiExtractPlayer(url) {
   return await res.json();
 }
 
-export async function apiExtractStream(postId, nonce, player, filmUrl, partKey = "") {
+export async function apiExtractStream(postId, nonce, player, filmUrl, partKey = "", ajaxUrl = "") {
   const partKeyParam = partKey ? `&partKey=${encodeURIComponent(partKey)}` : "";
+  const ajaxUrlParam = ajaxUrl ? `&ajaxUrl=${encodeURIComponent(ajaxUrl)}` : "";
   const res = await fetch(
-    `/api/extract-stream?postId=${postId}&nonce=${nonce}&player=${encodeURIComponent(player)}&filmUrl=${encodeURIComponent(filmUrl)}${partKeyParam}`
+    `/api/extract-stream?postId=${postId}&nonce=${nonce}&player=${encodeURIComponent(player)}&filmUrl=${encodeURIComponent(filmUrl)}${partKeyParam}${ajaxUrlParam}`
   );
   return await res.json();
 }
 
-export async function apiAnalyze(url, referer, quality = null) {
+export async function apiAnalyze(url, referer, quality = null, extra = {}) {
   const qualityParam = quality ? `&quality=${encodeURIComponent(quality)}` : "";
+  const spParam = extra && extra.sp ? `&sp=${encodeURIComponent(extra.sp)}` : "";
+  const spTParam = extra && extra.spT ? `&spT=${encodeURIComponent(extra.spT)}` : "";
+  const audioUrlParam = extra && extra.audioUrl ? `&audioUrl=${encodeURIComponent(extra.audioUrl)}` : "";
+  const audioLangParam = extra && extra.audioLang ? `&audioLang=${encodeURIComponent(extra.audioLang)}` : "";
   const res = await fetch(
-    `/api/analyze?url=${encodeURIComponent(url)}&referer=${encodeURIComponent(referer)}${qualityParam}`
+    `/api/analyze?url=${encodeURIComponent(url)}&referer=${encodeURIComponent(referer)}${qualityParam}${spParam}${spTParam}${audioUrlParam}${audioLangParam}`
   );
   return await res.json();
 }
@@ -128,3 +133,41 @@ export async function apiGetStorageInfo() {
   const res = await fetch("/api/storage-info");
   return await res.json();
 }
+
+export async function apiGetTasks() {
+  const res = await fetch("/api/tasks");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return await res.json();
+}
+
+export async function apiQueueEpisodes(payload) {
+  const res = await fetch("/api/queue-episodes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (res.status === 404) {
+    return { success: false, unsupported: true };
+  }
+  return await res.json();
+}
+
+export async function apiUploadTransfer(file, provider = "") {
+  const res = await fetch("/api/upload-transfer", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file, provider: provider || undefined }),
+  });
+  return await res.json();
+}
+
+export async function apiGetTransfers() {
+  const res = await fetch("/api/transfers");
+  return await res.json();
+}
+
+export async function apiGetTransferStatus(jobId) {
+  const res = await fetch(`/api/transfer-status/${encodeURIComponent(jobId)}`);
+  return await res.json();
+}
+

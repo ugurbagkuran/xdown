@@ -2,8 +2,8 @@ import http from "http";
 import https from "https";
 
 // Keep-alive agents for connection reuse across segments
-export const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 32 });
-export const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 32, rejectUnauthorized: false });
+export const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64 });
+export const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, rejectUnauthorized: false });
 
 // Helper to fetch content length of a URL with default browser headers
 export function fetchContentLength(url, headers = {}, redirectCount = 0) {
@@ -72,8 +72,8 @@ export function fetchContentLength(url, headers = {}, redirectCount = 0) {
   });
 }
 
-// Helper to fetch content of a URL into a Buffer
-export function fetchBuffer(url, headers = {}, redirectCount = 0, timeout = 12000) {
+// Helper to fetch content of a URL along with response metadata (including finalUrl after redirects)
+export function fetchBufferWithMeta(url, headers = {}, redirectCount = 0, timeout = 12000) {
   return new Promise((resolve, reject) => {
     if (redirectCount > 5)
       return reject(new Error("Çok fazla yönlendirme (Redirect loop)"));
@@ -112,7 +112,7 @@ export function fetchBuffer(url, headers = {}, redirectCount = 0, timeout = 1200
           ) {
             res.resume(); // drain to free socket
             const redirectUrl = new URL(res.headers.location, url).toString();
-            return fetchBuffer(redirectUrl, headers, redirectCount + 1, timeout)
+            return fetchBufferWithMeta(redirectUrl, headers, redirectCount + 1, timeout)
               .then(resolve)
               .catch(reject);
           }
@@ -125,7 +125,14 @@ export function fetchBuffer(url, headers = {}, redirectCount = 0, timeout = 1200
 
           const chunks = [];
           res.on("data", (chunk) => chunks.push(chunk));
-          res.on("end", () => resolve(Buffer.concat(chunks)));
+          res.on("end", () =>
+            resolve({
+              buffer: Buffer.concat(chunks),
+              finalUrl: url,
+              statusCode: res.statusCode,
+              headers: res.headers,
+            }),
+          );
           res.on("error", (err) => reject(err));
         },
       );
@@ -138,6 +145,11 @@ export function fetchBuffer(url, headers = {}, redirectCount = 0, timeout = 1200
       reject(e);
     }
   });
+}
+
+// Helper to fetch content of a URL into a Buffer
+export function fetchBuffer(url, headers = {}, redirectCount = 0, timeout = 12000) {
+  return fetchBufferWithMeta(url, headers, redirectCount, timeout).then((r) => r.buffer);
 }
 
 // Helper to check if a URL is reachable
@@ -182,7 +194,7 @@ export async function checkUrlReachable(url, referer = "") {
 
 // Helper to estimate total size of segments in an m3u8 playlist
 export async function estimateSegmentsSize(segments, extraHeaders, firstSegmentSize) {
-  const maxMeasuredSegments = Math.min(80, segments.length);
+  const maxMeasuredSegments = Math.min(12, segments.length);
   const sampleIndices = Array.from(
     new Set(
       Array.from({ length: maxMeasuredSegments }, (_, i) => {

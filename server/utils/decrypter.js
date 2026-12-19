@@ -75,11 +75,20 @@ export function applyDecryption(buffer, method, options = {}) {
     return decrypted;
   }
   if (method === "aes-128") {
-    let keyString = options.key || "";
-    let ivString = options.iv || "";
+    let keyString = String(options.key || "").trim().replace(/^0x/i, "");
+    let ivString = String(options.iv || "").trim().replace(/^0x/i, "");
 
     let keyBuffer = Buffer.from(keyString, "hex");
-    let ivBuffer = ivString ? Buffer.from(ivString, "hex") : Buffer.alloc(16); // Fallback to zeroes
+    let ivBuffer;
+    if (ivString) {
+      ivBuffer = Buffer.from(ivString.padStart(32, "0").slice(-32), "hex");
+    } else if (options.segmentIndex !== undefined) {
+      ivBuffer = Buffer.alloc(16);
+      const seq = BigInt(options.mediaSequence || 0) + BigInt(options.segmentIndex);
+      ivBuffer.writeBigUInt64BE(seq, 8);
+    } else {
+      ivBuffer = Buffer.alloc(16); // Fallback to zeroes
+    }
 
     const decipher = crypto.createDecipheriv(
       "aes-128-cbc",

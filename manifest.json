@@ -1,0 +1,16 @@
+{
+  "name": "xdown",
+  "short_name": "xdown",
+  "description": "Sunucu tabanlı film ve dizi indirme yöneticisi",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0c0c0c",
+  "theme_color": "#0c0c0c",
+  "icons": [
+    {
+      "src": "/download.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

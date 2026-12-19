@@ -9,3 +9,4 @@ diziyou_*.js
 *.mp4
 *.ts
 graphify-out/
+rust-server/target/
