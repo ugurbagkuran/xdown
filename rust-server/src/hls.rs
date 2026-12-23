@@ -1,5 +1,7 @@
 use crate::decrypter::{apply_decryption, detect_ts_offset, detect_xor_key};
-use crate::http_client::{estimate_segments_size, fetch_bytes, origin_from_url, EstimatedSize};
+use crate::http_client::{
+    estimate_segments_size, fetch_bytes, fetch_bytes_with_meta, origin_from_url, EstimatedSize,
+};
 use crate::scrapers::dizibal::parse_hls_attr_line;
 use crate::scrapers::fullhdfilmizle::compute_x_sp;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -68,6 +70,16 @@ fn hex_spaced(bytes: &[u8]) -> String {
         .join(" ")
 }
 
+fn is_fmp4_or_mp4(buf: &[u8]) -> bool {
+    if buf.len() < 8 {
+        return false;
+    }
+    matches!(
+        &buf[4..8],
+        b"ftyp" | b"styp" | b"moof" | b"moov" | b"sidx" | b"mdat" | b"free" | b"skip"
+    )
+}
+
 async fn analyze_media_playlist(
     client: &Client,
     content: &str,
@@ -79,6 +91,7 @@ async fn analyze_media_playlist(
 ) -> Result<AnalyzeResult, String> {
     let base_url = Url::parse(playlist_url).map_err(|e| format!("Geçersiz playlist URL: {}", e))?;
     let mut segments = Vec::new();
+    let mut init_segment: Option<String> = None;
     let mut media_sequence: u64 = 0;
     let mut key_info: Option<(String, String)> = None;
 
@@ -90,6 +103,13 @@ async fn analyze_media_playlist(
         if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             if let Ok(v) = rest.trim().parse::<u64>() {
                 media_sequence = v;
+            }
+        } else if line.starts_with("#EXT-X-MAP:") && init_segment.is_none() {
+            let attrs = parse_hls_attr_line(&line["#EXT-X-MAP:".len()..]);
+            if let Some(uri) = attrs.get("URI") {
+                if let Ok(resolved) = base_url.join(uri) {
+                    init_segment = Some(resolved.to_string());
+                }
             }
         } else if line.starts_with("#EXT-X-KEY:") && key_info.is_none() {
             let attrs = parse_hls_attr_line(&line["#EXT-X-KEY:".len()..]);
@@ -112,6 +132,10 @@ async fn analyze_media_playlist(
                 segments.push(resolved.to_string());
             }
         }
+    }
+
+    if let Some(init_url) = init_segment {
+        segments.insert(0, init_url);
     }
 
     if segments.is_empty() {
@@ -187,6 +211,16 @@ async fn analyze_media_playlist(
             } else {
                 "AES-128 HLS şifrelemesi tespit edildi.".to_string()
             },
+        }
+    } else if is_fmp4_or_mp4(&first_seg_buf) {
+        DecryptionSuggestion {
+            method: "none".to_string(),
+            key: None,
+            iv: None,
+            strip_bytes: None,
+            media_sequence,
+            confidence: "high".to_string(),
+            details: "Geçerli fMP4/CMAF formatı.".to_string(),
         }
     } else {
         let offset = detect_ts_offset(&first_seg_buf);
@@ -281,12 +315,15 @@ pub async fn analyze_url(
 
     let xsp1 = make_xsp();
     let extra1: Vec<(&str, &str)> = xsp1.as_deref().map(|v| vec![("X-Sp", v)]).unwrap_or_default();
-    let buf = fetch_bytes(client, url, referer, origin.as_deref(), &extra1, 15).await?;
-    let content = String::from_utf8_lossy(&buf).trim().to_string();
+    let (buf, final_url) =
+        fetch_bytes_with_meta(client, url, referer, origin.as_deref(), &extra1, 15).await?;
+    let content = String::from_utf8_lossy(&buf)
+        .trim_start_matches('\u{FEFF}')
+        .trim()
+        .to_string();
 
     if !content.starts_with("#EXTM3U") {
-        let offset = detect_ts_offset(&buf);
-        let suggestion = if offset == 0 {
+        let suggestion = if is_fmp4_or_mp4(&buf) {
             DecryptionSuggestion {
                 method: "none".to_string(),
                 key: None,
@@ -294,39 +331,52 @@ pub async fn analyze_url(
                 strip_bytes: None,
                 media_sequence: 0,
                 confidence: "high".to_string(),
-                details: "Doğrudan geçerli TS formatı.".to_string(),
-            }
-        } else if offset > 0 {
-            DecryptionSuggestion {
-                method: "strip".to_string(),
-                key: None,
-                iv: None,
-                strip_bytes: Some(offset as usize),
-                media_sequence: 0,
-                confidence: "high".to_string(),
-                details: format!("İlk {} byte sahte PNG/meta verisi içeriyor.", offset),
+                details: "Doğrudan geçerli MP4/fMP4 formatı.".to_string(),
             }
         } else {
-            let xor = detect_xor_key(&buf);
-            if xor >= 0 {
-                DecryptionSuggestion {
-                    method: "xor".to_string(),
-                    key: Some(format!("0x{:02x}", xor)),
-                    iv: None,
-                    strip_bytes: None,
-                    media_sequence: 0,
-                    confidence: "high".to_string(),
-                    details: format!("Tek byte XOR şifreleme tespit edildi. Anahtar: 0x{:X}", xor),
-                }
-            } else {
+            let offset = detect_ts_offset(&buf);
+            if offset == 0 {
                 DecryptionSuggestion {
                     method: "none".to_string(),
                     key: None,
                     iv: None,
                     strip_bytes: None,
                     media_sequence: 0,
-                    confidence: "low".to_string(),
-                    details: "Bilinmeyen format".to_string(),
+                    confidence: "high".to_string(),
+                    details: "Doğrudan geçerli TS formatı.".to_string(),
+                }
+            } else if offset > 0 {
+                DecryptionSuggestion {
+                    method: "strip".to_string(),
+                    key: None,
+                    iv: None,
+                    strip_bytes: Some(offset as usize),
+                    media_sequence: 0,
+                    confidence: "high".to_string(),
+                    details: format!("İlk {} byte sahte PNG/meta verisi içeriyor.", offset),
+                }
+            } else {
+                let xor = detect_xor_key(&buf);
+                if xor >= 0 {
+                    DecryptionSuggestion {
+                        method: "xor".to_string(),
+                        key: Some(format!("0x{:02x}", xor)),
+                        iv: None,
+                        strip_bytes: None,
+                        media_sequence: 0,
+                        confidence: "high".to_string(),
+                        details: format!("Tek byte XOR şifreleme tespit edildi. Anahtar: 0x{:X}", xor),
+                    }
+                } else {
+                    DecryptionSuggestion {
+                        method: "none".to_string(),
+                        key: None,
+                        iv: None,
+                        strip_bytes: None,
+                        media_sequence: 0,
+                        confidence: "low".to_string(),
+                        details: "Bilinmeyen format".to_string(),
+                    }
                 }
             }
         };
@@ -356,13 +406,13 @@ pub async fn analyze_url(
     }
 
     if content.contains("#EXT-X-STREAM-INF") {
-        let base_url = Url::parse(url).map_err(|e| format!("Geçersiz master URL: {}", e))?;
+        let base_url = Url::parse(&final_url).map_err(|e| format!("Geçersiz master URL: {}", e))?;
         let lines: Vec<&str> = content.lines().collect();
         static RE_RES: OnceLock<Regex> = OnceLock::new();
         let re_res = RE_RES.get_or_init(|| Regex::new(r"(?i)(\d+)x(\d+)").unwrap());
 
         let mut best_url: Option<String> = None;
-        let mut best_score: u64 = 0;
+        let mut best_rank: (u64, u64, u64) = (0, 0, 0);
         let mut best_aud_group: Option<String> = None;
         let mut matched_url: Option<String> = None;
         let mut matched_aud_group: Option<String> = None;
@@ -415,15 +465,15 @@ pub async fn analyze_url(
                     }
                 }
                 if let Some(cur) = next_url {
-                    let score = if w > 0 { w } else { bw };
+                    let rank = (h, w, bw);
                     if let Some(q) = quality {
                         if h > 0 && format!("{}p", h) == q {
                             matched_url = Some(cur.clone());
                             matched_aud_group = aud_grp.clone();
                         }
                     }
-                    if score > best_score || best_url.is_none() {
-                        best_score = score;
+                    if rank > best_rank || best_url.is_none() {
+                        best_rank = rank;
                         best_url = Some(cur);
                         best_aud_group = aud_grp;
                     }
@@ -460,10 +510,10 @@ pub async fn analyze_url(
                 .filter(|s| !s.is_empty())
                 .and_then(|target| {
                     let tl = target.to_lowercase();
-                    let prefix = &tl[..tl.len().min(2)];
+                    let prefix: String = tl.chars().take(2).collect();
                     pool.iter()
                         .copied()
-                        .find(|t| t.language == tl || t.language.starts_with(prefix))
+                        .find(|t| t.language == tl || (!prefix.is_empty() && t.language.starts_with(&prefix)))
                 })
                 .or_else(|| pool.iter().copied().find(|t| t.is_default))
                 .or_else(|| {
@@ -480,12 +530,16 @@ pub async fn analyze_url(
             let xsp_v = make_xsp();
             let extra_v: Vec<(&str, &str)> =
                 xsp_v.as_deref().map(|v| vec![("X-Sp", v)]).unwrap_or_default();
-            let vid_buf = fetch_bytes(client, &vid_url, referer, origin.as_deref(), &extra_v, 15).await?;
-            let vid_str = String::from_utf8_lossy(&vid_buf).trim().to_string();
+            let (vid_buf, vid_final_url) =
+                fetch_bytes_with_meta(client, &vid_url, referer, origin.as_deref(), &extra_v, 15).await?;
+            let vid_str = String::from_utf8_lossy(&vid_buf)
+                .trim_start_matches('\u{FEFF}')
+                .trim()
+                .to_string();
             let mut vid_res = analyze_media_playlist(
                 client,
                 &vid_str,
-                &vid_url,
+                &vid_final_url,
                 referer,
                 origin.as_deref(),
                 sp,
@@ -498,12 +552,16 @@ pub async fn analyze_url(
                     let xsp_a = make_xsp();
                     let extra_a: Vec<(&str, &str)> =
                         xsp_a.as_deref().map(|v| vec![("X-Sp", v)]).unwrap_or_default();
-                    let aud_buf = fetch_bytes(client, &aud_url, referer, origin.as_deref(), &extra_a, 15).await?;
-                    let aud_str = String::from_utf8_lossy(&aud_buf).trim().to_string();
+                    let (aud_buf, aud_final_url) =
+                        fetch_bytes_with_meta(client, &aud_url, referer, origin.as_deref(), &extra_a, 15).await?;
+                    let aud_str = String::from_utf8_lossy(&aud_buf)
+                        .trim_start_matches('\u{FEFF}')
+                        .trim()
+                        .to_string();
                     let aud_res = analyze_media_playlist(
                         client,
                         &aud_str,
-                        &aud_url,
+                        &aud_final_url,
                         referer,
                         origin.as_deref(),
                         sp,
@@ -526,19 +584,24 @@ pub async fn analyze_url(
 
     // Direct media playlist (possibly with explicit separate audio_url)
     let mut vid_res =
-        analyze_media_playlist(client, &content, url, referer, origin.as_deref(), sp, sp_t).await?;
+        analyze_media_playlist(client, &content, &final_url, referer, origin.as_deref(), sp, sp_t)
+            .await?;
 
     if let Some(aud_url) = audio_url.filter(|s| !s.is_empty()) {
         if !vid_res.segments.is_empty() {
             let xsp_a = make_xsp();
             let extra_a: Vec<(&str, &str)> =
                 xsp_a.as_deref().map(|v| vec![("X-Sp", v)]).unwrap_or_default();
-            let aud_buf = fetch_bytes(client, aud_url, referer, origin.as_deref(), &extra_a, 15).await?;
-            let aud_str = String::from_utf8_lossy(&aud_buf).trim().to_string();
+            let (aud_buf, aud_final_url) =
+                fetch_bytes_with_meta(client, aud_url, referer, origin.as_deref(), &extra_a, 15).await?;
+            let aud_str = String::from_utf8_lossy(&aud_buf)
+                .trim_start_matches('\u{FEFF}')
+                .trim()
+                .to_string();
             let aud_res = analyze_media_playlist(
                 client,
                 &aud_str,
-                aud_url,
+                &aud_final_url,
                 referer,
                 origin.as_deref(),
                 sp,

@@ -95,6 +95,9 @@ pub fn apply_decryption(
             let clean_iv = iv.trim().trim_start_matches("0x").trim_start_matches("0X");
             let mut iv_arr = [0u8; 16];
             if !clean_iv.is_empty() {
+                if !clean_iv.is_ascii() {
+                    return Err("Geçersiz AES-128 IV (ASCII dışı karakter)".to_string());
+                }
                 let padded = if clean_iv.len() < 32 {
                     format!("{:0>32}", clean_iv)
                 } else {

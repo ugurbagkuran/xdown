@@ -1,648 +1,244 @@
 <!DOCTYPE html>
-<html class="dark" lang="tr">
+<html lang="tr" data-theme="dark">
 <head>
-    <meta charset="utf-8"/>
-    <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-    <title>xdown. // library_canvas</title>
-    <link rel="manifest" href="/manifest.json"/>
-    <meta name="theme-color" content="#0c0c0c"/>
-    <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-    <link href="https://fonts.googleapis.com" rel="preconnect"/>
-    <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-    <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet"/>
-    <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet"/>
-    <link rel="stylesheet" href="style.css?v=3.0" />
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
-    <script id="tailwind-config">
-        tailwind.config = {
-          darkMode: "class",
-          theme: {
-            extend: {
-              "colors": {
-                      "surface-variant": "#343535",
-                      "on-tertiary-fixed-variant": "#00504e",
-                      "background": "#0c0c0c",
-                      "tertiary-fixed-dim": "#7ed5d2",
-                      "on-primary": "#552007",
-                      "on-error": "#690005",
-                      "surface-container-highest": "#343535",
-                      "on-tertiary": "#003736",
-                      "surface-container-high": "#292a2a",
-                      "on-surface-variant": "#d9c2b9",
-                      "surface-tint": "#ffb598",
-                      "secondary-fixed-dim": "#c8c6c5",
-                      "on-primary-fixed-variant": "#72361b",
-                      "tertiary-container": "#6fc6c3",
-                      "on-tertiary-container": "#005250",
-                      "surface-bright": "#383939",
-                      "on-secondary-fixed": "#1b1c1c",
-                      "outline-variant": "#333333",
-                      "on-secondary-fixed-variant": "#474746",
-                      "primary-container": "#f8a380",
-                      "on-secondary-container": "#b7b5b4",
-                      "primary-fixed-dim": "#ffb598",
-                      "inverse-on-surface": "#2f3131",
-                      "error-container": "#93000a",
-                      "on-tertiary-fixed": "#00201f",
-                      "surface-container": "#1a1a1a",
-                      "surface-container-lowest": "#0d0e0f",
-                      "inverse-surface": "#e3e2e2",
-                      "on-error-container": "#ffdad6",
-                      "secondary-container": "#262626",
-                      "on-primary-container": "#74371c",
-                      "surface-container-low": "#141414",
-                      "tertiary-fixed": "#9af2ee",
-                      "outline": "#333333",
-                      "on-secondary": "#303030",
-                      "surface-dim": "#0c0c0c",
-                      "secondary": "#c8c6c5",
-                      "on-surface": "#e3e2e2",
-                      "inverse-primary": "#8f4c30",
-                      "primary": "#ffc7b1",
-                      "primary-fixed": "#ffdbce",
-                      "surface": "#121414",
-                      "tertiary": "#8be2df",
-                      "secondary-fixed": "#e4e2e1",
-                      "error": "#ffb4ab",
-                      "on-background": "#e3e2e2",
-                      "on-primary-fixed": "#370e00"
-              },
-              "borderRadius": {
-                      "DEFAULT": "4px",
-                      "sm": "4px",
-                      "md": "6px",
-                      "lg": "8px",
-                      "xl": "12px",
-                      "full": "9999px"
-              },
-              "spacing": {
-                      "unit": "4px",
-                      "gutter": "16px",
-                      "container-max": "1440px",
-                      "margin-desktop": "48px",
-                      "margin-mobile": "16px"
-              },
-              "fontFamily": {
-                      "sans": ["Hanken Grotesk", "sans-serif"],
-                      "mono": ["JetBrains Mono", "monospace"]
-              }
-            }
-          }
-        }
-    </script>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0c0c0c" />
+  <title>xdown</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/download.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css?v=5.5" />
 </head>
-<body class="bg-background text-on-background font-sans antialiased h-screen flex flex-col md:flex-row overflow-hidden selection:bg-primary-container selection:text-on-primary-container">
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <button type="button" class="brand" data-tab="library">
+        <span class="brand-wordmark">xdown</span>
+        <span class="brand-tag" id="top-runtime">sunucu</span>
+      </button>
 
-    <!-- Responsive Shell: Top Nav for Mobile -->
-    <nav id="mobile-nav" class="md:hidden fixed top-0 w-full z-50 bg-surface-container-low border-b border-outline-variant">
-        <div class="flex justify-between items-center px-margin-mobile py-4 w-full">
-            <div class="font-mono text-lg font-bold text-primary-container tracking-tighter">&gt;_ xdown.</div>
-            <div class="flex gap-4">
-                <button id="btn-download-manager-mobile" class="relative text-primary-container hover:opacity-85">
-                    <span class="material-symbols-outlined">download_done</span>
-                    <span id="download-count-badge-mobile" class="absolute -top-1 -right-1 bg-primary-container text-black text-[9px] font-bold rounded-full w-4 h-4 flex items-center justify-center hidden">0</span>
-                </button>
-            </div>
-        </div>
-        <div class="flex px-margin-mobile gap-6 overflow-x-auto border-b border-outline-variant pt-2">
-            <button id="nav-library-mobile" class="nav-tab-btn text-primary-container font-bold border-b-2 border-primary-container pb-2 text-sm whitespace-nowrap" data-tab="tab-library">kutuphane.</button>
-            <button id="nav-search-mobile" class="nav-tab-btn text-on-surface-variant font-medium pb-2 text-sm whitespace-nowrap" data-tab="tab-search">film_ara.</button>
-            <button id="nav-settings-mobile" class="nav-tab-btn text-on-surface-variant font-medium pb-2 text-sm whitespace-nowrap" data-tab="tab-settings">ayarlar.</button>
-        </div>
-    </nav>
+      <nav class="top-nav" aria-label="Ana Menü">
+        <button type="button" class="nav-link active" data-tab="library">Kütüphane</button>
+        <button type="button" class="nav-link" data-tab="discover">Ara &amp; İndir</button>
+        <button type="button" class="nav-link" data-tab="queue">Kuyruk <span id="nav-q-count" class="nav-count"></span></button>
+        <button type="button" class="nav-link" data-tab="settings">Ayarlar</button>
+      </nav>
 
-    <!-- Responsive Shell: Side Nav for Desktop -->
-    <aside class="hidden md:flex flex-col bg-surface-container-low border-r border-outline-variant h-full w-64 p-gutter gap-4 flex-shrink-0 z-40">
-        <div class="mb-8">
-            <h1 class="font-mono text-lg text-primary-container font-bold">&gt;_ xdown.</h1>
-            <p class="font-mono text-[10px] text-on-surface-variant mt-1">v4.0.2-stable // system_active.</p>
-        </div>
-        <nav class="flex flex-col gap-2 flex-grow">
-            <button id="nav-library" class="nav-tab-btn flex items-center gap-3 px-4 py-3 bg-secondary-container text-on-secondary-container rounded-xl font-bold transition-all text-sm text-left w-full scale-95 duration-150" data-tab="tab-library">
-                <span class="material-symbols-outlined">movie_filter</span>
-                kutuphane.
-            </button>
-            <button id="nav-search" class="nav-tab-btn flex items-center gap-3 px-4 py-3 text-on-surface-variant hover:bg-surface-variant rounded-xl transition-all text-sm text-left w-full" data-tab="tab-search">
-                <span class="material-symbols-outlined">download</span>
-                film_indirme.
-            </button>
-            <button id="nav-settings" class="nav-tab-btn flex items-center gap-3 px-4 py-3 text-on-surface-variant hover:bg-surface-variant rounded-xl transition-all text-sm text-left w-full" data-tab="tab-settings">
-                <span class="material-symbols-outlined">settings</span>
-                ayarlar.
-            </button>
-        </nav>
-        
-        <!-- Active Downloads Manager Popover Launcher -->
-        <div class="relative mt-auto">
-            <button id="btn-download-manager" class="w-full py-3 px-4 bg-surface-container border border-outline rounded-xl font-mono text-xs text-on-surface hover:border-primary-container transition-colors flex justify-between items-center">
-                <span class="flex items-center gap-2">
-                    <span class="material-symbols-outlined text-[16px]">downloading</span> aktif_indirmeler.
-                </span>
-                <span id="download-count-badge" class="bg-primary-container text-black text-[10px] font-bold rounded-full px-1.5 py-0.5 hidden">0</span>
-            </button>
-            
-            <!-- Download Manager Dropdown Panel -->
-            <div id="download-manager-panel" class="absolute bottom-14 left-0 w-72 bg-surface-container border border-outline rounded-xl p-4 hidden shadow-2xl z-50">
-                <div class="flex justify-between items-center border-b border-outline pb-2 mb-3">
-                    <span class="font-mono text-xs text-primary-container">aktif_kuyruk.</span>
-                    <button id="btn-clear-dm" class="text-[10px] text-red-400 hover:underline">temizle.</button>
-                </div>
-                <div id="dm-tasks-list" class="flex flex-col gap-3 max-h-60 overflow-y-auto">
-                    <div class="dm-empty text-center text-xs text-on-surface-variant/50 py-4 font-mono">aktif indirme yok.</div>
-                </div>
-            </div>
-        </div>
-    </aside>
-
-    <!-- Main Content Canvas -->
-    <main class="flex-grow flex flex-col h-full overflow-y-auto relative pt-28 md:pt-0">
-        <!-- Desktop Header -->
-        <header class="hidden md:flex justify-between items-center px-margin-desktop py-6 w-full border-b border-outline/30 sticky top-0 bg-background/95 backdrop-blur-md z-30">
-            <div class="flex items-center gap-3">
-                <span id="header-icon" class="material-symbols-outlined text-[28px] text-primary-container">movie_filter</span>
-                <h2 id="header-title" class="font-mono text-xl font-bold text-on-surface">kütüphane_</h2>
-            </div>
-        </header>
-
-        <!-- Dynamic Content Tabs -->
-        <div class="px-margin-mobile md:px-margin-desktop py-6 w-full flex-grow flex flex-col">
-            
-            <!-- ══════════ SEKMELİ 1: FİLM ARA ══════════ -->
-            <div id="tab-search" class="tab-panel hidden flex flex-col gap-6">
-                <!-- Search Section Card -->
-                <div class="bg-surface-container border border-outline rounded-xl p-6 flex flex-col gap-4">
-                    <div class="flex items-center gap-2 border-b border-outline/30 pb-3">
-                        <span class="material-symbols-outlined text-primary-container">search</span>
-                        <h3 class="font-mono text-sm text-on-surface">otomatik_arama_servisi.</h3>
-                    </div>
-                    
-                    <div class="flex flex-col md:flex-row gap-4 items-center">
-                        <div class="flex bg-surface-container-low border border-outline rounded-full p-1 shrink-0 h-11 items-center">
-                            <button class="type-btn px-4 py-2 rounded-full text-xs font-bold bg-primary-container text-black transition-all" data-type="movie">film_ara.</button>
-                            <button class="type-btn px-4 py-2 rounded-full text-xs font-bold text-on-surface-variant hover:text-on-surface transition-all" data-type="series">dizi_ara.</button>
-                        </div>
-                        
-                        <div class="flex-grow flex w-full gap-2 items-center">
-                            <input type="text" id="search-input" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" data-ms-editor="false" class="flex-grow h-11 bg-surface-container-low border border-outline rounded-full px-5 text-sm text-on-surface focus:border-primary-container focus:ring-1 focus:ring-primary-container outline-none transition-all placeholder:text-on-surface-variant/40" placeholder="aranacak film adını girin..."/>
-                            <button id="btn-search" class="h-11 px-6 bg-primary-container text-black font-bold rounded-full text-xs hover:bg-primary-fixed transition-colors flex items-center justify-center gap-1.5 shrink-0">
-                                <span class="material-symbols-outlined text-[18px]">search</span> ara.
-                            </button>
-                        </div>
-                    </div>
-
-                    <!-- Film Grid Arama Sonuçları -->
-                    <div id="film-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 mt-4">
-                        <div class="search-empty col-span-full text-center py-12 flex flex-col items-center justify-center gap-3">
-                            <span class="material-symbols-outlined text-4xl text-on-surface-variant/20">terminal</span>
-                            <span class="font-mono text-xs text-on-surface-variant/50">arama_sorgusu_bekleniyor...</span>
-                        </div>
-                    </div>
-                </div>
-                
-                <!-- Otomatik indirme kuyruğu (Gizli tutuluyor, JS referansları için) -->
-                <div id="download-queue" class="hidden"></div>
-            </div>
-
-            <!-- ══════════ SEKMELİ 2: KÜTÜPHANE ══════════ -->
-            <div id="tab-library" class="tab-panel flex flex-col gap-6">
-                <!-- Library Filter Header -->
-                <div class="flex flex-col md:flex-row gap-4 justify-between items-start md:items-center bg-surface-container/60 border border-outline/30 rounded-xl p-3.5">
-                    <!-- Technical Search -->
-                    <div class="relative w-full md:w-80 group">
-                        <span class="material-symbols-outlined absolute left-3.5 top-1/2 -translate-y-1/2 text-on-surface-variant group-focus-within:text-primary-container transition-colors text-[18px]">search</span>
-                        <input id="library-search-input" class="w-full bg-surface-container-low border border-outline rounded-lg py-2 pl-10 pr-4 text-xs text-on-surface font-mono focus:border-primary-container focus:ring-1 focus:ring-primary-container outline-none transition-all placeholder:text-on-surface-variant/40" placeholder="kütüphanede_ara." type="text"/>
-                    </div>
-                    
-                    <!-- Quick Stats & Storage Info -->
-                    <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-on-surface-variant w-full md:w-auto justify-between md:justify-end">
-                        <div id="library-storage-badge" class="flex items-center gap-2 bg-surface-container-low border border-outline/40 px-3 py-1.5 rounded-lg">
-                            <span class="text-on-surface-variant/70">indirilen: <strong id="lib-size-val" class="text-primary-container">0 B</strong></span>
-                            <span class="text-outline">|</span>
-                            <span class="text-on-surface-variant/70">boş alan: <strong id="lib-free-val" class="text-on-surface">0 GB</strong></span>
-                        </div>
-                        <div class="flex items-center gap-2">
-                            <span class="bg-surface-container-low border border-outline/40 px-2.5 py-1.5 rounded-lg">öğe: <strong id="library-total-count" class="text-primary-container">0</strong></span>
-                            <button id="btn-open-downloads-dir" title="İndirilenler klasörünü Windows Gezgini'nde aç" class="flex items-center gap-1.5 px-3 py-1.5 bg-surface-container hover:bg-surface-variant border border-outline rounded-lg text-xs font-mono text-on-surface transition-colors cursor-pointer">
-                                <span class="material-symbols-outlined text-[16px] text-primary-container">folder_open</span>
-                                <span class="hidden sm:inline">klasörü_aç.</span>
-                            </button>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Library Grid -->
-                <div id="library-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-6">
-                    <div class="library-empty col-span-full text-center py-16 border border-dashed border-outline rounded-xl flex flex-col items-center justify-center gap-3">
-                        <span class="material-symbols-outlined text-4xl text-on-surface-variant/20">folder_open</span>
-                        <span class="font-mono text-xs text-on-surface-variant/50">indirilen film bulunamadı.</span>
-                    </div>
-                </div>
-            </div>
-
-            <!-- ══════════ SEKMELİ 3: AYARLAR ══════════ -->
-            <div id="tab-settings" class="tab-panel hidden flex flex-col gap-6">
-                <div class="bg-surface-container border border-outline rounded-xl p-6 flex flex-col gap-6 max-w-2xl">
-                    <div class="flex items-center gap-2 border-b border-outline/30 pb-3">
-                        <span class="material-symbols-outlined text-primary-container">settings</span>
-                        <h3 class="font-mono text-sm text-on-surface">uygulama_ayarları.</h3>
-                    </div>
-
-                    <!-- 1. Kütüphane Konumu Ayarı -->
-                    <div class="flex flex-col gap-2">
-                        <label class="font-mono text-xs text-on-surface-variant">kütüphane_konumu (indirilenler klasörü):</label>
-                        <div class="flex gap-2">
-                            <input type="text" id="settings-downloads-dir" readonly class="flex-grow h-11 bg-surface-container-low border border-outline rounded-xl px-4 text-xs font-mono text-on-surface outline-none cursor-default" placeholder="Klasör seçilmedi..."/>
-                            <button id="btn-settings-select-dir" class="h-11 px-5 bg-primary-container text-black font-bold rounded-xl text-xs hover:bg-primary-fixed transition-colors flex items-center gap-1.5 shrink-0">
-                                <span class="material-symbols-outlined text-[18px]">folder_open</span> seç.
-                            </button>
-                        </div>
-                        <p class="text-[10px] text-on-surface-variant/60 font-mono">İndirilen videolar ve dizi bölümleri bu klasörden okunacaktır.</p>
-                    </div>
-
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6 border-t border-outline/20 pt-6">
-                        <!-- 2. Eşzamanlı İndirme Sayısı -->
-                        <div class="flex flex-col gap-2">
-                            <label for="settings-concurrency" class="font-mono text-xs text-on-surface-variant">maks_eşzamanlı_indirme:</label>
-                            <select id="settings-concurrency" class="h-11 bg-surface-container-low border border-outline rounded-xl px-4 text-xs text-on-surface outline-none">
-                                <option value="4">4 segment (Yavaş bağlantılar)</option>
-                                <option value="5">5 segment (Düşük - Eski varsayılan)</option>
-                                <option value="8">8 segment (Dengeli)</option>
-                                <option value="12">12 segment (Hızlı)</option>
-                                <option value="16" selected>16 segment (Önerilen)</option>
-                                <option value="24">24 segment (Çok hızlı)</option>
-                                <option value="32">32 segment (Maksimum / Sunucu)</option>
-                            </select>
-                        </div>
-
-                        <!-- 3. Varsayılan Oynatma Hızı -->
-                        <div class="flex flex-col gap-2">
-                            <label for="settings-playback-speed" class="font-mono text-xs text-on-surface-variant">varsayılan_oynatma_hızı:</label>
-                            <select id="settings-playback-speed" class="h-11 bg-surface-container-low border border-outline rounded-xl px-4 text-xs text-on-surface outline-none">
-                                <option value="0.5">0.5x</option>
-                                <option value="0.75">0.75x</option>
-                                <option value="1" selected>1x (Normal)</option>
-                                <option value="1.25">1.25x</option>
-                                <option value="1.5">1.5x</option>
-                                <option value="2">2x</option>
-                            </select>
-                        </div>
-                    </div>
-
-                    <!-- 4. Eşzamanlı Görev & Bulut Transfer Ayarları -->
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6 border-t border-outline/20 pt-6">
-                        <div class="flex flex-col gap-2">
-                            <label for="settings-concurrent-tasks" class="font-mono text-xs text-on-surface-variant">maks_eşzamanlı_görev (bölüm):</label>
-                            <select id="settings-concurrent-tasks" class="h-11 bg-surface-container-low border border-outline rounded-xl px-4 text-xs text-on-surface outline-none">
-                                <option value="1">1 görev (Tek tek)</option>
-                                <option value="2">2 görev</option>
-                                <option value="3">3 görev</option>
-                                <option value="4" selected>4 görev (Önerilen - 1 GB RAM)</option>
-                                <option value="6">6 görev</option>
-                                <option value="8">8 görev</option>
-                                <option value="10">10 görev (Maksimum)</option>
-                            </select>
-                        </div>
-
-                        <div class="flex flex-col gap-2">
-                            <label for="settings-transfer-provider" class="font-mono text-xs text-on-surface-variant">transfer_servisi:</label>
-                            <select id="settings-transfer-provider" class="h-11 bg-surface-container-low border border-outline rounded-xl px-4 text-xs text-on-surface outline-none">
-                                <option value="gofile" selected>Gofile.io (Önerilen)</option>
-                                <option value="buzzheavier">Buzzheavier</option>
-                            </select>
-                        </div>
-                    </div>
-
-                    <div class="flex items-center gap-3 border-t border-outline/20 pt-6">
-                        <input type="checkbox" id="settings-auto-transfer" class="w-4 h-4 bg-surface-container-low border border-outline rounded text-primary-container focus:ring-primary-container cursor-pointer"/>
-                        <div class="flex flex-col">
-                            <label for="settings-auto-transfer" class="font-mono text-xs text-on-surface-variant cursor-pointer">indirme_bitince_otomatik_transfer_linki_oluştur.</label>
-                            <span class="text-[9px] text-on-surface-variant/50">Biten dosyalar RAM kullanmadan stream edilerek seçili servise yüklenir ve hazır link kütüphanede saklanır.</span>
-                        </div>
-                    </div>
-
-                    <!-- 5. Bildirim Tercihi -->
-                    <div class="flex items-center gap-3 border-t border-outline/20 pt-6">
-                        <input type="checkbox" id="settings-notifications" class="w-4 h-4 bg-surface-container-low border border-outline rounded text-primary-container focus:ring-primary-container cursor-pointer"/>
-                        <div class="flex flex-col">
-                            <label for="settings-notifications" class="font-mono text-xs text-on-surface-variant cursor-pointer">indirme_tamamlandığında_bildir.</label>
-                            <span class="text-[9px] text-on-surface-variant/50">İndirmeler bittiğinde sistem bildirimi gösterilir.</span>
-                        </div>
-                    </div>
-
-                    <!-- Kaydet Butonu -->
-                    <div class="flex justify-end border-t border-outline/20 pt-6">
-                        <button id="btn-settings-save" class="h-11 px-8 bg-primary-container text-black font-bold rounded-xl text-xs hover:bg-primary-fixed transition-colors flex items-center justify-center gap-1.5">
-                            <span class="material-symbols-outlined text-[18px]">save</span> ayarları_kaydet.
-                        </button>
-                    </div>
-
-                </div>
-            </div>
-
-        </div>
-    </main>
-
-    <!-- Sezon & Bölüm Seçim Modalı -->
-    <div id="series-modal" class="modal-overlay hidden">
-        <div class="modal-content glass max-w-4xl w-full bg-surface-container border-2 border-primary-container p-6 rounded-xl flex flex-col gap-5 shadow-2xl">
-            <div class="modal-header flex justify-between items-center border-b border-outline pb-3">
-                <div class="flex items-center gap-2">
-                    <span class="material-symbols-outlined text-primary-container">tv</span>
-                    <h2 id="modal-series-title" class="font-mono text-base font-bold text-on-surface">dizi_adi.</h2>
-                </div>
-                <button id="btn-close-modal" class="px-4 py-1.5 bg-red-950/40 text-red-400 border border-red-500/30 rounded-full text-xs font-bold hover:bg-red-900/60 transition-colors">
-                    kapat.
-                </button>
-            </div>
-            <div class="modal-body flex flex-col gap-4">
-                <div id="modal-seasons-bar" class="seasons-bar flex gap-2 overflow-x-auto pb-2 custom-scrollbar">
-                    <!-- Sezon Butonları -->
-                </div>
-                
-                <div id="bulk-download-panel" class="bulk-download-panel bg-surface-container-low border border-outline rounded-xl p-4 hidden flex-col gap-3">
-                    <div class="bulk-title font-mono text-xs text-primary-container flex items-center gap-1.5 font-bold">
-                        <span class="material-symbols-outlined text-[18px]">download_done</span> sezonu_toplu_indir.
-                    </div>
-                    <div class="bulk-controls flex flex-wrap gap-4 items-center">
-                        <div class="control-group flex items-center gap-2">
-                            <label for="bulk-lang" class="font-mono text-xs text-on-surface-variant">varsayılan_yayın:</label>
-                            <select id="bulk-lang" class="bg-surface-container border border-outline rounded-lg px-3 py-1.5 text-xs text-on-surface outline-none focus:border-primary-container">
-                            </select>
-                        </div>
-                        <div class="control-group flex items-center gap-2">
-                            <label for="bulk-quality" class="font-mono text-xs text-on-surface-variant">varsayılan_kalite:</label>
-                            <select id="bulk-quality" class="bg-surface-container border border-outline rounded-lg px-3 py-1.5 text-xs text-on-surface outline-none focus:border-primary-container">
-                            </select>
-                        </div>
-                        <div class="ml-auto flex flex-wrap gap-2">
-                            <button id="btn-selected-download" class="px-4 py-2 bg-surface-container border border-primary-container/60 text-primary-container font-bold rounded-full text-xs hover:bg-primary-container hover:text-black transition-colors flex items-center gap-1.5">
-                                <span class="material-symbols-outlined text-[16px]">checklist</span> seçilenleri_indir.
-                            </button>
-                            <button id="btn-bulk-download" class="px-5 py-2 bg-primary-container text-black font-bold rounded-full text-xs hover:bg-primary-fixed transition-colors flex items-center gap-1.5">
-                                <span class="material-symbols-outlined text-[16px]">folder_zip</span> tüm_sezonu_indir.
-                            </button>
-                        </div>
-                    </div>
-                </div>
-
-                <div id="modal-episodes-list" class="episodes-list max-h-[440px] overflow-y-auto flex flex-col gap-2.5 pr-2 custom-scrollbar">
-                    <!-- Bölümler -->
-                </div>
-            </div>
-        </div>
+      <div class="topbar-right">
+        <span class="server-readout" id="top-free">—</span>
+        <button type="button" class="theme-btn" id="theme-toggle">Açık</button>
+      </div>
     </div>
+  </header>
 
-    <!-- Custom Confirm Modal Overlay -->
-    <div id="custom-confirm-modal" class="modal-overlay hidden" style="z-index: 2000;">
-        <div class="modal-content max-w-sm w-full p-6 bg-surface-container border-2 border-primary-container rounded-xl flex flex-col gap-4 shadow-2xl relative">
-            <div class="modal-header border-b border-outline pb-3">
-                <h2 class="font-mono text-sm text-primary-container font-bold flex items-center gap-2"><span class="material-symbols-outlined text-[18px]">warning</span> sistem_onayi.</h2>
-            </div>
-            <div class="modal-body text-xs text-on-surface-variant leading-relaxed py-2">
-                <p id="custom-confirm-text"></p>
-            </div>
-            <div class="modal-footer flex justify-end gap-3 border-t border-outline pt-3">
-                <button id="btn-confirm-yes" class="px-4 py-1.5 bg-primary-container text-black font-bold rounded-full text-xs hover:bg-primary-fixed transition-colors">tamam.</button>
-                <button id="btn-confirm-no" class="px-4 py-1.5 bg-surface-container-highest text-on-surface border border-outline rounded-full text-xs hover:bg-surface-variant transition-colors">iptal.</button>
-            </div>
-        </div>
+  <div id="queue-strip" class="queue-strip hidden" role="button" tabindex="0">
+    <div class="queue-strip-inner">
+      <div class="queue-strip-left">
+        <span class="queue-mini-track"><span id="strip-fill" class="queue-mini-fill" style="width:0%"></span></span>
+        <span id="strip-text" class="queue-strip-text">Sunucuya iniyor...</span>
+      </div>
+      <span id="strip-meta" class="queue-strip-meta">Kuyruğu Gör →</span>
     </div>
+  </div>
 
-    <!-- Video Player Modal Overlay -->
-    <div id="video-player-modal" class="modal-overlay hidden" style="z-index: 2100;">
-        <div class="video-player-content max-w-5xl w-[90%] bg-black border-2 border-primary-container rounded-xl overflow-hidden flex flex-col shadow-2xl relative">
-            <!-- Modal Header -->
-            <div class="modal-header flex justify-between items-center bg-surface-container px-6 py-4 border-b border-outline">
-                <div class="flex items-center gap-2 overflow-hidden mr-4">
-                    <span class="material-symbols-outlined text-primary-container">movie</span>
-                    <h2 id="video-player-title" class="font-mono text-xs text-on-surface truncate">video_oynatici.</h2>
-                </div>
-                <button id="btn-close-video" class="px-4 py-1.5 bg-red-950/40 text-red-400 border border-red-500/30 rounded-full text-xs font-bold hover:bg-red-900/60 transition-colors flex items-center gap-1">
-                    <span class="material-symbols-outlined text-[14px]">close</span> kapat.
-                </button>
-            </div>
-            
-            <!-- Video Container -->
-            <div class="video-player-body relative aspect-video flex items-center justify-center group overflow-hidden bg-black">
-                <video id="main-video-element" class="w-full h-full object-contain"></video>
-                
-                <!-- Ortada Büyük Play/Pause Göstergesi -->
-                <div id="video-giant-indicator" class="absolute inset-0 flex items-center justify-center pointer-events-none z-10 opacity-0">
-                    <div class="w-20 h-20 bg-black/60 rounded-full flex items-center justify-center border border-white/20 transform scale-75 transition-all">
-                        <span class="material-symbols-outlined text-[48px] text-white">play_arrow</span>
-                    </div>
-                </div>
+  <main class="wrap">
+    <!-- KÜTÜPHANE -->
+    <section id="view-library">
+      <div id="hero-slot"></div>
 
-                <!-- Otomatik Sonraki Bölüm Sayacı -->
-                <div id="next-episode-countdown" class="absolute bottom-24 right-6 bg-black/95 border border-primary-container/40 p-4 rounded-xl shadow-2xl z-20 flex flex-col gap-2 w-72 transition-all duration-300 transform translate-y-10 opacity-0 pointer-events-none">
-                    <div class="text-[10px] font-mono text-primary-container uppercase tracking-wider font-bold">SIRADAKİ BÖLÜM</div>
-                    <div class="text-xs font-bold text-on-surface truncate" id="next-ep-countdown-title">Bölüm Adı</div>
-                    <div class="flex items-center justify-between gap-4 mt-1">
-                        <span class="text-[11px] text-on-surface-variant font-mono animate-pulse" id="next-ep-countdown-time">15 saniye içinde...</span>
-                        <button id="btn-next-ep-countdown-play" class="px-3 py-1 bg-primary-container text-black font-bold rounded-lg text-[10px] hover:bg-primary-fixed transition-all flex items-center gap-1">
-                            <span class="material-symbols-outlined text-[12px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span> Şimdi Oynat
-                        </button>
-                    </div>
-                </div>
-
-                <!-- Oynatıcı İçi Dikey Bölüm Seçici Paneli (Netflix Benzeri) -->
-                <div id="video-episodes-panel" class="absolute top-0 right-0 bottom-0 w-80 bg-black/95 backdrop-blur-md border-l border-outline/20 z-20 flex flex-col translate-x-full">
-                    <div class="p-4 border-b border-outline/20 flex justify-between items-center bg-surface-container/20">
-                        <span class="font-bold text-xs text-primary-container font-mono">bölümler.</span>
-                        <button id="btn-close-episodes-panel" class="text-on-surface-variant hover:text-on-surface flex items-center">
-                            <span class="material-symbols-outlined text-[18px]">close</span>
-                        </button>
-                    </div>
-                    <!-- Sezon Seçici Dropdown -->
-                    <div class="p-3 border-b border-outline/10 bg-surface-container/10 hidden relative" id="video-episodes-season-container">
-                        <select id="video-episodes-season-select" class="hidden"></select>
-                        <button id="btn-video-season-picker" class="w-full bg-black/40 border border-outline rounded-lg py-2 px-3 font-mono text-xs text-on-surface flex items-center justify-between gap-1.5 hover:text-primary-container hover:border-primary-container transition-all">
-                            <span id="video-season-display-value">Sezon 1</span>
-                            <span class="material-symbols-outlined text-[14px] transition-transform select-arrow-icon" style="font-size: 14px;">keyboard_arrow_down</span>
-                        </button>
-                        <div id="video-season-dropdown-list" class="absolute left-3 right-3 top-13 bg-black border border-outline/30 rounded-xl py-2 shadow-2xl z-30 flex flex-col gap-1 transition-all opacity-0 pointer-events-none transform -translate-y-2">
-                            <!-- Dinamik doldurulacak -->
-                        </div>
-                    </div>
-                    <!-- Bölüm Listesi -->
-                    <div class="flex-1 overflow-y-auto p-3 flex flex-col gap-2 custom-scrollbar" id="video-episodes-list"></div>
-                </div>
-                
-                <!-- Altyazı Özelleştirme Ayar Paneli (Netflix Tarzı) -->
-                <div id="subtitle-settings-panel" class="hidden">
-                    <div class="sub-settings-header">
-                        <span>altyazi_ayarlari.</span>
-                        <button id="btn-close-sub-settings" class="text-on-surface-variant hover:text-on-surface flex items-center">
-                            <span class="material-symbols-outlined text-[14px]">close</span>
-                        </button>
-                    </div>
-                    <div class="sub-settings-group">
-                        <span class="sub-settings-label">Yazı Boyutu (<span id="sub-size-val">100%</span>)</span>
-                        <input type="range" id="sub-slider-size" min="70" max="200" step="5" value="100" class="sub-settings-slider"/>
-                    </div>
-                    <div class="sub-settings-group">
-                        <span class="sub-settings-label">Konum / Yükseklik (<span id="sub-y-val">0px</span>)</span>
-                        <input type="range" id="sub-slider-y" min="-120" max="20" step="5" value="0" class="sub-settings-slider"/>
-                    </div>
-                    <div class="sub-settings-group">
-                        <span class="sub-settings-label">Yazı Rengi</span>
-                        <div class="sub-options-grid" id="sub-color-options">
-                            <button class="sub-option-btn active" data-color="#ffffff">Beyaz</button>
-                            <button class="sub-option-btn" data-color="#ffff00">Sarı</button>
-                            <button class="sub-option-btn" data-color="#00ff00">Yeşil</button>
-                            <button class="sub-option-btn" data-color="#00ffff">Mavi</button>
-                        </div>
-                    </div>
-                    <div class="sub-settings-group">
-                        <span class="sub-settings-label">Arka Plan</span>
-                        <div class="sub-options-grid" id="sub-bg-options">
-                            <button class="sub-option-btn active" data-bg="rgba(0, 0, 0, 0.6)">Koyu</button>
-                            <button class="sub-option-btn" data-bg="rgba(0, 0, 0, 0.3)">Yarı</button>
-                            <button class="sub-option-btn" data-bg="rgba(0, 0, 0, 0.8)">Koyu+</button>
-                            <button class="sub-option-btn" data-bg="transparent">Yok</button>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Custom Controls Overlay -->
-                <div class="video-controls-overlay absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent p-6 flex flex-col gap-4 z-10" id="video-controls-overlay">
-                    <!-- Timeline Slider -->
-                    <div class="video-timeline-wrapper h-4 flex items-center cursor-pointer relative" id="video-timeline-wrapper">
-                        <div class="video-timeline-bg w-full h-1 bg-white/20 relative transition-[height] hover:h-1.5" id="video-timeline-bg">
-                            <div class="video-timeline-fill h-full bg-primary-container w-0 absolute left-0 top-0" id="video-timeline-fill"></div>
-                            <div class="video-timeline-handle w-3 h-3 bg-white border border-primary-container absolute top-1/2 -translate-y-1/2 -translate-x-1/2 hidden group-hover:block rounded-full" id="video-timeline-handle"></div>
-                        </div>
-                    </div>
-                    
-                    <div class="flex justify-between items-center">
-                        <!-- Left Controls: Play, Rewind, Forward, Next Episode, Volume -->
-                        <div class="flex items-center gap-4">
-                            <button id="btn-video-play" class="w-10 h-10 flex items-center justify-center text-on-background hover:text-primary-container hover:bg-white/5 border border-transparent hover:border-outline rounded-full transition-all" title="Oynat/Duraklat (Space)">
-                                <span class="material-symbols-outlined">play_arrow</span>
-                            </button>
-                            <button id="btn-video-rewind" class="w-10 h-10 flex items-center justify-center text-on-background hover:text-primary-container hover:bg-white/5 border border-transparent hover:border-outline rounded-full transition-all" title="10 Saniye Geri (Sol Yön Tuşu)">
-                                <span class="material-symbols-outlined">replay_10</span>
-                            </button>
-                            <button id="btn-video-forward" class="w-10 h-10 flex items-center justify-center text-on-background hover:text-primary-container hover:bg-white/5 border border-transparent hover:border-outline rounded-full transition-all" title="10 Saniye İleri (Sağ Yön Tuşu)">
-                                <span class="material-symbols-outlined">forward_10</span>
-                            </button>
-                            <button id="btn-video-next-ep" class="w-10 h-10 flex items-center justify-center text-on-background hover:text-primary-container hover:bg-white/5 border border-transparent hover:border-outline rounded-full transition-all hidden" title="Sonraki Bölüm">
-                                <span class="material-symbols-outlined">skip_next</span>
-                            </button>
-                            
-                            <div class="flex items-center gap-2 group/volume ml-2">
-                                <button id="btn-video-mute" class="w-10 h-10 flex items-center justify-center text-on-background hover:text-primary-container hover:bg-white/5 border border-transparent hover:border-outline rounded-full transition-all" title="Sessiz">
-                                    <span class="material-symbols-outlined">volume_up</span>
-                                </button>
-                                <input type="range" id="video-volume-slider" min="0" max="1" step="0.05" value="1" class="w-16 h-1 bg-white/20 rounded-full outline-none appearance-none cursor-pointer accent-primary-container transition-all group-hover/volume:w-20"/>
-                            </div>
-                        </div>
-                        
-                        <!-- Center Time Display -->
-                        <div class="font-mono text-xs text-on-surface flex items-center gap-1.5">
-                            <span id="video-current-time">00:00:00</span>
-                            <span class="text-on-surface-variant/40">/</span>
-                            <span id="video-duration">00:00:00</span>
-                        </div>
-                        
-                        <!-- Right Controls: Speed, Episodes, Subtitle, PiP, Fullscreen -->
-                        <div class="flex items-center gap-3">
-                            <!-- Gizli Orijinal Select Elementleri (Uyum için) -->
-                            <select id="video-speed-select" class="hidden">
-                                <option value="0.5">0.5x</option>
-                                <option value="0.75">0.75x</option>
-                                <option value="1" selected>hız: 1x</option>
-                                <option value="1.25">1.25x</option>
-                                <option value="1.5">1.5x</option>
-                                <option value="2">2x</option>
-                            </select>
-                            <select id="video-subtitle-select" class="hidden">
-                                <option value="off">altyazi: kapali</option>
-                            </select>
-
-                            <!-- Bölümler Paneli Tetikleyici -->
-                            <button id="btn-video-episodes" class="w-10 h-10 flex items-center justify-center text-on-background hover:text-primary-container hover:bg-white/5 border border-transparent hover:border-outline rounded-full transition-all hidden" title="Bölümler">
-                                <span class="material-symbols-outlined">playlist_play</span>
-                            </button>
-
-                            <!-- YouTube Tarzı Birleşik Ayarlar Menüsü -->
-                            <div class="relative inline-block" id="settings-dropdown-wrapper">
-                                <button id="btn-video-settings" class="w-10 h-10 flex items-center justify-center text-on-background hover:text-primary-container hover:bg-white/5 border border-transparent hover:border-outline rounded-full transition-all" title="Ayarlar">
-                                    <span class="material-symbols-outlined">settings</span>
-                                </button>
-                                <div id="video-settings-menu" class="absolute bottom-12 right-0 bg-black/95 border border-outline/30 rounded-xl py-2 shadow-2xl z-30 min-w-[200px] flex flex-col transition-all opacity-0 pointer-events-none transform translate-y-2 text-on-surface">
-                                    
-                                    <!-- 1. Ana Panel -->
-                                    <div id="settings-main-panel" class="flex flex-col gap-0.5">
-                                        <button id="btn-submenu-speed" class="px-4 py-2.5 hover:bg-white/5 text-left text-xs flex justify-between items-center transition-colors">
-                                            <div class="flex items-center gap-2">
-                                                <span class="material-symbols-outlined text-[18px]">slow_motion_video</span>
-                                                <span>Oynatma Hızı</span>
-                                            </div>
-                                            <div class="flex items-center gap-0.5 text-primary-container font-mono text-[11px]">
-                                                <span id="menu-speed-val">1x</span>
-                                                <span class="material-symbols-outlined text-[16px]">chevron_right</span>
-                                            </div>
-                                        </button>
-                                        <button id="btn-submenu-subtitle" class="px-4 py-2.5 hover:bg-white/5 text-left text-xs flex justify-between items-center transition-colors">
-                                            <div class="flex items-center gap-2">
-                                                <span class="material-symbols-outlined text-[18px]">subtitles</span>
-                                                <span>Altyazı</span>
-                                            </div>
-                                            <div class="flex items-center gap-0.5 text-primary-container font-mono text-[11px]">
-                                                <span id="menu-subtitle-val">kapalı</span>
-                                                <span class="material-symbols-outlined text-[16px]">chevron_right</span>
-                                            </div>
-                                        </button>
-                                    </div>
-
-                                    <!-- 2. Hız Alt Paneli -->
-                                    <div id="settings-speed-panel" class="hidden flex flex-col gap-0.5">
-                                        <button id="btn-speed-back" class="px-3 py-2 border-b border-outline/10 text-left text-xs font-bold flex items-center gap-1 text-on-surface-variant hover:text-on-surface transition-colors">
-                                            <span class="material-symbols-outlined text-[18px]">chevron_left</span>
-                                            <span>Oynatma Hızı</span>
-                                        </button>
-                                        <div id="settings-speed-options" class="flex flex-col max-h-48 overflow-y-auto custom-scrollbar">
-                                            <button class="px-4 py-2 text-left text-xs font-mono hover:bg-white/5 hover:text-primary-container transition-colors" data-value="0.5">0.5x</button>
-                                            <button class="px-4 py-2 text-left text-xs font-mono hover:bg-white/5 hover:text-primary-container transition-colors" data-value="0.75">0.75x</button>
-                                            <button class="px-4 py-2 text-left text-xs font-mono hover:bg-white/5 hover:text-primary-container transition-colors active text-primary-container" data-value="1">1x (Normal)</button>
-                                            <button class="px-4 py-2 text-left text-xs font-mono hover:bg-white/5 hover:text-primary-container transition-colors" data-value="1.25">1.25x</button>
-                                            <button class="px-4 py-2 text-left text-xs font-mono hover:bg-white/5 hover:text-primary-container transition-colors" data-value="1.5">1.5x</button>
-                                            <button class="px-4 py-2 text-left text-xs font-mono hover:bg-white/5 hover:text-primary-container transition-colors" data-value="2">2x</button>
-                                        </div>
-                                    </div>
-
-                                    <!-- 3. Altyazı Alt Paneli -->
-                                    <div id="settings-subtitle-panel" class="hidden flex flex-col gap-0.5">
-                                        <button id="btn-subtitle-back" class="px-3 py-2 border-b border-outline/10 text-left text-xs font-bold flex items-center gap-1 text-on-surface-variant hover:text-on-surface transition-colors">
-                                            <span class="material-symbols-outlined text-[18px]">chevron_left</span>
-                                            <span>Altyazı</span>
-                                        </button>
-                                        <div id="settings-subtitle-options" class="flex flex-col max-h-40 overflow-y-auto custom-scrollbar">
-                                            <!-- Dinamik doldurulacak -->
-                                        </div>
-                                        <button id="btn-submenu-subtitle-settings" class="px-4 py-2 mt-1 border-t border-outline/10 hover:bg-white/5 text-left text-xs text-on-surface-variant hover:text-primary-container flex items-center gap-2 transition-colors">
-                                            <span class="material-symbols-outlined text-[18px]">tune</span>
-                                            <span>Altyazı Seçenekleri</span>
-                                        </button>
-                                    </div>
-
-                                </div>
-                            </div>
-                            
-                            <button id="btn-video-pip" class="w-10 h-10 flex items-center justify-center text-on-background hover:text-primary-container hover:bg-white/5 border border-transparent hover:border-outline rounded-full transition-all" title="Picture in Picture">
-                                <span class="material-symbols-outlined">picture_in_picture_alt</span>
-                            </button>
-                            <button id="btn-video-fullscreen" class="w-10 h-10 flex items-center justify-center text-on-background hover:text-primary-container hover:bg-white/5 border border-transparent hover:border-outline rounded-full transition-all" title="Tam Ekran (F)">
-                                <span class="material-symbols-outlined">fullscreen</span>
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            </div>
+      <div class="utility-bar">
+        <div class="tabs-inline" id="lib-filters">
+          <button type="button" class="tab-text active" data-filter="all">Tümü <span class="mono" id="cnt-all">0</span></button>
+          <button type="button" class="tab-text" data-filter="movie">Filmler <span class="mono" id="cnt-movie">0</span></button>
+          <button type="button" class="tab-text" data-filter="series">Diziler <span class="mono" id="cnt-series">0</span></button>
+          <button type="button" class="tab-text" data-filter="transfer">Link Hazır <span class="mono" id="cnt-transfer">0</span></button>
         </div>
-    </div>
 
-    <script src="app.js?v=3.0" type="module"></script>
+        <div class="utility-right">
+          <input type="text" id="lib-search" class="inline-search" placeholder="Arşivde ara" autocomplete="off" />
+          <div class="view-switch" role="group" aria-label="Görünüm">
+            <button type="button" class="view-btn active" data-view="grid">Afiş</button>
+            <button type="button" class="view-btn" data-view="list">Liste</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="lib-container"></div>
+    </section>
+
+    <!-- ARA & İNDİR -->
+    <section id="view-discover" class="hidden">
+      <div class="discover-head">
+        <h1 class="page-h1">Ara &amp; Sunucuya İndir</h1>
+        <p class="page-lead">Seçtiğin film, dizi veya anime doğrudan sunucu diskine iner; telefonunun kotasını harcamaz. İndirme bitince tarayıcıdan izle veya cihazına indir.</p>
+
+        <form class="big-search-form" id="discover-form">
+          <input type="text" id="discover-input" class="big-search-input" placeholder="Film, dizi veya anime adı..." autocomplete="off" spellcheck="false" />
+          <button type="submit" class="big-search-btn" id="discover-submit">Ara</button>
+        </form>
+        <div class="discover-note" id="discover-note">Hedef: /opt/xdown/downloads · Tarayıcıyı kapatsan da sunucuda devam eder</div>
+      </div>
+
+      <div class="utility-bar">
+        <div class="tabs-inline" id="discover-types">
+          <button type="button" class="tab-text active" data-type="all">Tümü <span class="mono" id="d-cnt-all">0</span></button>
+          <button type="button" class="tab-text" data-type="movie">Film <span class="mono" id="d-cnt-movie">0</span></button>
+          <button type="button" class="tab-text" data-type="series">Dizi <span class="mono" id="d-cnt-series">0</span></button>
+          <button type="button" class="tab-text" data-type="anime">Anime <span class="mono" id="d-cnt-anime">0</span></button>
+        </div>
+        <span class="mono" style="font-size:11px;color:var(--ink-3);" id="discover-count">Arama bekleniyor</span>
+      </div>
+
+      <div id="discover-grid"></div>
+    </section>
+
+    <!-- KUYRUK -->
+    <section id="view-queue" class="hidden">
+      <div class="discover-head">
+        <h1 class="page-h1">Kuyruk</h1>
+        <p class="page-lead">Sunucuda devam eden indirmeler ve cihazına almaya hazır dosyalar.</p>
+        <div class="storage-row">
+          <div class="storage-top">
+            <span id="q-dir-label">Sunucu diski</span>
+            <span id="q-storage-text">—</span>
+          </div>
+          <div class="storage-track">
+            <div id="q-storage-fill" class="storage-fill" style="width:0%"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="q-batch-area"></div>
+
+      <div class="section-label">
+        <span>Sunucuya İniyor (<span id="q-active-count">0</span>)</span>
+        <button type="button" class="btn-ghost mono hidden" style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;color:var(--danger);" id="btn-cancel-all-queue">Tümünü İptal Et</button>
+      </div>
+      <div id="q-active-list"></div>
+
+      <div class="section-label">
+        <span>Sunucuda Hazır / Geçmiş</span>
+        <div style="display:flex;gap:14px;align-items:center;">
+          <button type="button" class="btn-ghost mono" style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;" id="btn-refresh-queue">Yenile</button>
+          <button type="button" class="btn-ghost mono" style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;" id="btn-clear-done">Gizle</button>
+        </div>
+      </div>
+      <div id="q-done-list"></div>
+    </section>
+
+    <!-- AYARLAR -->
+    <section id="view-settings" class="hidden">
+      <div class="discover-head">
+        <h1 class="page-h1">Ayarlar</h1>
+        <p class="page-lead">Sunucu klasörü, paralellik ve bulut aktarım tercihleri.</p>
+      </div>
+
+      <div class="settings-section">
+        <div>
+          <h3>Depolama</h3>
+          <p>İndirilen tüm film ve diziler bu sunucu klasöründe saklanır ve kütüphanede listelenir.</p>
+        </div>
+        <div class="settings-fields">
+          <div class="field">
+            <label for="set-dir">Sunucu İndirme Klasörü</label>
+            <input id="set-dir" type="text" class="mono" placeholder="/opt/xdown/downloads" />
+          </div>
+          <div class="mono" style="font-size:11px;color:var(--ink-2);" id="set-health-line">Sunucu durumu yükleniyor...</div>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div>
+          <h3>İndirme Hızı &amp; Kuyruk</h3>
+          <p>1 GB RAM sunucuda aynı anda 4 görev ve 16 parça önerilen dengedir.</p>
+        </div>
+        <div class="settings-fields">
+          <div class="field">
+            <label for="set-tasks">Aynı anda inen bölüm sayısı</label>
+            <select id="set-tasks">
+              <option value="1">1 görev</option>
+              <option value="2">2 görev</option>
+              <option value="3">3 görev</option>
+              <option value="4">4 görev (Önerilen)</option>
+              <option value="6">6 görev</option>
+              <option value="8">8 görev</option>
+              <option value="10">10 görev</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="set-seg">Parça paralelliği</label>
+            <select id="set-seg">
+              <option value="4">4 parça</option>
+              <option value="8">8 parça</option>
+              <option value="12">12 parça</option>
+              <option value="16">16 parça (Önerilen)</option>
+              <option value="24">24 parça</option>
+              <option value="32">32 parça</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div>
+          <h3>Bulut Aktarım &amp; Oynatıcı</h3>
+          <p>Transfer linki oluşturduğunda dosyayı telefonuna Azure 100 GB kotanı harcamadan indirebilirsin.</p>
+        </div>
+        <div class="settings-fields">
+          <div class="field">
+            <label for="set-provider">Transfer servisi</label>
+            <select id="set-provider">
+              <option value="gofile">Gofile.io (Önerilen)</option>
+              <option value="buzzheavier">Buzzheavier</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="set-speed">Varsayılan oynatma hızı</label>
+            <select id="set-speed">
+              <option value="0.5">0.5x</option>
+              <option value="0.75">0.75x</option>
+              <option value="1">1x (Normal)</option>
+              <option value="1.25">1.25x</option>
+              <option value="1.5">1.5x</option>
+              <option value="2">2x</option>
+            </select>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="set-auto-link" />
+            <div>
+              <strong>Bittiğinde otomatik transfer linki oluştur</strong>
+              <span>Dosya sunucudan stream edilerek yüklenir, hazır link kütüphanede durur.</span>
+            </div>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="set-notify" />
+            <div>
+              <strong>Tarayıcı bildirimi gönder</strong>
+              <span>Sunucuya indirme tamamlandığında bildirim alırsın.</span>
+            </div>
+          </label>
+          <div>
+            <button type="button" class="btn btn-solid" id="btn-save-settings">Kaydet</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav" aria-label="Alt Menü">
+    <button type="button" class="bnav-link active" data-tab="library">Kütüphane</button>
+    <button type="button" class="bnav-link" data-tab="discover">Ara</button>
+    <button type="button" class="bnav-link" data-tab="queue">Kuyruk <span id="bnav-q-count" class="mono"></span></button>
+    <button type="button" class="bnav-link" data-tab="settings">Ayarlar</button>
+  </nav>
+
+  <div id="modal-root"></div>
+  <div id="confirm-root"></div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <script src="app.js?v=5.5" type="module"></script>
 </body>
 </html>

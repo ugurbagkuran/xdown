@@ -42,7 +42,7 @@ fn normalize_lang(lang: &str) -> String {
     } else if !l.is_empty() {
         l
     } else {
-        "tr".to_string()
+        String::new()
     }
 }
 
@@ -213,7 +213,7 @@ pub async fn search_series(client: &Client, q: &str) -> Result<Vec<SearchItem>, 
     let mut seen = HashSet::new();
 
     if let Ok(data) = serde_json::from_str::<Value>(&text) {
-        for key in ["series", "anime"] {
+        for key in ["series"] {
             if let Some(arr) = data.get(key).and_then(|v| v.as_array()) {
                 for item in arr {
                     let Some(item_url) = item.get("url").and_then(|v| v.as_str()) else {
@@ -269,7 +269,7 @@ pub async fn search_series(client: &Client, q: &str) -> Result<Vec<SearchItem>, 
         static RE_H: OnceLock<Regex> = OnceLock::new();
         static RE_TAGS: OnceLock<Regex> = OnceLock::new();
         let re_card = RE_CARD.get_or_init(|| {
-            Regex::new(r#"(?is)<a\s+href="(https?://[^"]+/(?:series|anime)/[^"?#]+)"[^>]*>(.*?)</a>"#).unwrap()
+            Regex::new(r#"(?is)<a\s+href="(https?://[^"]+/series/[^"?#]+)"[^>]*>(.*?)</a>"#).unwrap()
         });
         let re_img = RE_IMG.get_or_init(|| Regex::new(r#"(?i)<img[^>]+src="([^"]+)"[^>]*alt="([^"]*)""#).unwrap());
         let re_h = RE_H.get_or_init(|| Regex::new(r#"(?is)<(?:h[23]|p)[^>]*>(.*?)</(?:h[23]|p)>"#).unwrap());
@@ -450,10 +450,16 @@ pub async fn extract_series_video(client: &Client, url: &str) -> Result<Vec<Seri
     let mut lang_counts: HashMap<String, usize> = HashMap::new();
     if let Some(arr) = cfg.get("subs").and_then(|v| v.as_array()) {
         for sub in arr {
-            let Some(src) = sub.get("src").and_then(|v| v.as_str()) else {
+            let Some(src) = sub
+                .get("src")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 continue;
             };
-            let base_lang = normalize_lang(sub.get("lang").and_then(|v| v.as_str()).unwrap_or(""));
+            let raw_lang = normalize_lang(sub.get("lang").and_then(|v| v.as_str()).unwrap_or(""));
+            let base_lang = if raw_lang.is_empty() { "tr".to_string() } else { raw_lang };
             let count = lang_counts.entry(base_lang.clone()).or_insert(0);
             *count += 1;
             let unique_lang = if *count == 1 {

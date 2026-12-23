@@ -4,6 +4,7 @@ mod ffmpeg;
 mod hls;
 mod http_client;
 mod scrapers;
+mod subtitles;
 mod task_manager;
 mod transfer;
 
@@ -24,9 +25,11 @@ use ffmpeg::{convert_ts_to_playable_mp4, ensure_cache_dir, generate_video_thumbn
 use hls::analyze_url;
 use http_client::{build_http_client, origin_from_url};
 use reqwest::Client;
+use scrapers::animeizle::{extract_anime_video, get_anime_detail, is_animeizle_url, search_anime};
 use scrapers::dizibal::{extract_series_video, get_series_detail, search_series};
 use scrapers::fullhdfilmizle::{
     extract_movie_player, extract_stream_from_iframe, fetch_player_iframe_url, search_movies,
+    SearchItem,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -90,15 +93,105 @@ fn resolve_safe_file(base_dir: &str, file_param: &str) -> Option<(String, PathBu
 }
 
 fn subtitle_lang_label(lang: &str) -> String {
-    match lang.to_lowercase().as_str() {
-        "tr" => "Turkce".to_string(),
-        "en" => "English".to_string(),
-        "de" => "Deutsch".to_string(),
-        "es" => "Espanol".to_string(),
-        "fr" => "Francais".to_string(),
-        other if !other.is_empty() => other.to_uppercase(),
-        _ => "Bilinmeyen".to_string(),
+    let low = lang.trim().to_lowercase();
+    let (base, num) = {
+        let digits_start = low
+            .char_indices()
+            .find(|(_, c)| c.is_ascii_digit())
+            .map(|(i, _)| i);
+        match digits_start {
+            Some(i) if i > 0 => (&low[..i], &low[i..]),
+            _ => (low.as_str(), ""),
+        }
+    };
+    let name = match base {
+        "tr" | "tur" => "Türkçe",
+        "en" | "eng" => "English",
+        "de" | "deu" => "Deutsch",
+        "es" | "spa" => "Español",
+        "fr" | "fra" => "Français",
+        "ar" | "ara" => "العربية",
+        "pt" | "por" => "Português",
+        "" => "Bilinmeyen",
+        other => return other.to_uppercase(),
+    };
+    if num.is_empty() {
+        name.to_string()
+    } else {
+        format!("{} {}", name, num)
     }
+}
+
+fn find_subtitles_for_stem(all_files: &[String], stem: &str) -> Vec<Value> {
+    let prefix = format!("{}.", stem);
+    let mut found: Vec<(u8, String, Value)> = Vec::new();
+    for name in all_files {
+        let Some(after_prefix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let low_after = after_prefix.to_lowercase();
+        let (lang_raw, ext) = if low_after.ends_with(".vtt") {
+            (&after_prefix[..after_prefix.len() - 4], "vtt")
+        } else if low_after.ends_with(".srt") {
+            (&after_prefix[..after_prefix.len() - 4], "srt")
+        } else {
+            continue;
+        };
+        // Strict lang segment: no extra dots so "One_Piece.2024.tr.vtt" doesn't match "One_Piece.mp4"
+        if lang_raw.contains('.') {
+            continue;
+        }
+        let lang = if lang_raw.trim().is_empty() {
+            "tr".to_string()
+        } else {
+            lang_raw.trim().to_lowercase()
+        };
+        let priority = if lang.starts_with("tr") {
+            0
+        } else if lang.starts_with("en") {
+            1
+        } else {
+            2
+        };
+        let encoded = percent_encoding::utf8_percent_encode(
+            name,
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+        found.push((
+            priority,
+            lang.clone(),
+            json!({
+                "lang": lang,
+                "label": subtitle_lang_label(&lang),
+                "file": name,
+                "ext": ext,
+                "src": format!("/downloads/{}", encoded),
+            }),
+        ));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, _, v)| v).collect()
+}
+
+fn video_stem_from_subtitle_name(sub_file: &str) -> String {
+    let without_ext = sub_file
+        .strip_suffix(".vtt")
+        .or_else(|| sub_file.strip_suffix(".VTT"))
+        .or_else(|| sub_file.strip_suffix(".srt"))
+        .or_else(|| sub_file.strip_suffix(".SRT"))
+        .unwrap_or(sub_file);
+    // Strip trailing .<lang> (e.g. ".tr", ".en", ".tr2") if short alphanumeric tag
+    if let Some((stem, tag)) = without_ext.rsplit_once('.') {
+        if !stem.is_empty()
+            && !tag.is_empty()
+            && tag.len() <= 8
+            && tag.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return stem.to_string();
+        }
+    }
+    without_ext.to_string()
 }
 
 async fn basic_auth_middleware(
@@ -138,6 +231,35 @@ async fn no_cache_api_middleware(req: Request, next: Next) -> Response {
     );
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     headers.insert(header::EXPIRES, HeaderValue::from_static("0"));
+    resp
+}
+
+async fn static_cache_and_guard_middleware(req: Request, next: Next) -> Response {
+    let p = req.uri().path().to_lowercase();
+    let blocked = p == "/settings.json"
+        || p.starts_with("/.git")
+        || p.starts_with("/rust-server")
+        || p.ends_with(".env")
+        || p.ends_with(".log")
+        || p == "/server.js"
+        || p == "/main.js"
+        || p == "/package.json"
+        || p == "/package-lock.json";
+    if blocked {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    let mut resp = next.run(req).await;
+    if p == "/"
+        || p.ends_with(".html")
+        || p.ends_with(".js")
+        || p.ends_with(".css")
+        || p.ends_with(".json")
+    {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, must-revalidate"),
+        );
+    }
     resp
 }
 
@@ -237,6 +359,73 @@ struct SearchQuery {
     item_type: Option<String>,
 }
 
+fn fold_search_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'ı' | 'İ' | 'I' => out.push('i'),
+            'ş' | 'Ş' => out.push('s'),
+            'ğ' | 'Ğ' => out.push('g'),
+            'ü' | 'Ü' => out.push('u'),
+            'ö' | 'Ö' => out.push('o'),
+            'ç' | 'Ç' => out.push('c'),
+            c => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn interleave_search_results(
+    movies: Vec<SearchItem>,
+    series: Vec<SearchItem>,
+    animes: Vec<SearchItem>,
+    query: &str,
+) -> Vec<SearchItem> {
+    let q_norm = fold_search_text(query.trim());
+    let mut exact = Vec::new();
+    let mut m_rest = Vec::new();
+    let mut s_rest = Vec::new();
+    let mut a_rest = Vec::new();
+
+    for (items, dest) in [
+        (movies, &mut m_rest),
+        (series, &mut s_rest),
+        (animes, &mut a_rest),
+    ] {
+        for item in items {
+            if !q_norm.is_empty() && fold_search_text(item.title.trim()) == q_norm {
+                exact.push(item);
+            } else {
+                dest.push(item);
+            }
+        }
+    }
+
+    let max_len = m_rest.len().max(s_rest.len()).max(a_rest.len());
+    let mut merged = Vec::with_capacity(exact.len() + m_rest.len() + s_rest.len() + a_rest.len());
+    merged.extend(exact);
+
+    let mut mi = m_rest.into_iter();
+    let mut si = s_rest.into_iter();
+    let mut ai = a_rest.into_iter();
+    for _ in 0..max_len {
+        if let Some(x) = mi.next() {
+            merged.push(x);
+        }
+        if let Some(x) = si.next() {
+            merged.push(x);
+        }
+        if let Some(x) = ai.next() {
+            merged.push(x);
+        }
+    }
+    merged
+}
+
 async fn search_handler(
     State(state): State<AppState>,
     Query(q): Query<SearchQuery>,
@@ -248,10 +437,44 @@ async fn search_handler(
         );
     };
 
-    let res = if q.item_type.as_deref() == Some("series") {
-        search_series(&state.client, &query).await
-    } else {
-        search_movies(&state.client, &query).await
+    let res = match q.item_type.as_deref().unwrap_or("all") {
+        "movie" => search_movies(&state.client, &query).await,
+        "series" => search_series(&state.client, &query).await,
+        "anime" => search_anime(&state.client, &query).await,
+        _ => {
+            let (m_res, s_res, a_res) = tokio::join!(
+                search_movies(&state.client, &query),
+                search_series(&state.client, &query),
+                search_anime(&state.client, &query)
+            );
+            let mut errs = Vec::new();
+            let movies = match m_res {
+                Ok(v) => v,
+                Err(e) => {
+                    errs.push(format!("Film: {}", e));
+                    Vec::new()
+                }
+            };
+            let series = match s_res {
+                Ok(v) => v,
+                Err(e) => {
+                    errs.push(format!("Dizi: {}", e));
+                    Vec::new()
+                }
+            };
+            let animes = match a_res {
+                Ok(v) => v,
+                Err(e) => {
+                    errs.push(format!("Anime: {}", e));
+                    Vec::new()
+                }
+            };
+            if errs.len() == 3 {
+                Err(errs.join(" | "))
+            } else {
+                Ok(interleave_search_results(movies, series, animes, &query))
+            }
+        }
     };
 
     match res {
@@ -597,7 +820,12 @@ async fn series_detail_handler(
             Json(json!({ "success": false, "error": "Dizi URL'si gerekli." })),
         );
     };
-    match get_series_detail(&state.client, &url).await {
+    let res = if is_animeizle_url(&url) {
+        get_anime_detail(&state.client, &url).await
+    } else {
+        get_series_detail(&state.client, &url).await
+    };
+    match res {
         Ok(seasons) => (StatusCode::OK, Json(json!({ "success": true, "seasons": seasons }))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -616,7 +844,12 @@ async fn extract_series_video_handler(
             Json(json!({ "success": false, "error": "Bölüm URL'si gerekli." })),
         );
     };
-    match extract_series_video(&state.client, &url).await {
+    let res = if is_animeizle_url(&url) {
+        extract_anime_video(&state.client, &url).await
+    } else {
+        extract_series_video(&state.client, &url).await
+    };
+    match res {
         Ok(streams) => (StatusCode::OK, Json(json!({ "success": true, "streams": streams }))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -633,54 +866,64 @@ async fn downloads_list_handler(State(state): State<AppState>) -> impl IntoRespo
     }
 
     let transfers = load_transfers(&downloads_dir);
-    let mut files = Vec::new();
+    let mut all_names: Vec<String> = Vec::new();
+    let mut video_entries: Vec<(String, std::fs::Metadata)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir_path) {
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_file() {
                 continue;
             }
+            let name = entry.file_name().to_string_lossy().to_string();
+            all_names.push(name.clone());
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_lowercase())
                 .unwrap_or_default();
-            if ext != "mp4" && ext != "ts" {
-                continue;
+            if ext == "mp4" || ext == "ts" {
+                if let Ok(meta) = entry.metadata() {
+                    video_entries.push((name, meta));
+                }
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let created_dt: chrono::DateTime<chrono::Utc> = meta
-                .modified()
-                .or_else(|_| meta.created())
-                .map(Into::into)
-                .unwrap_or_else(|_| chrono::Utc::now());
-            let encoded = percent_encoding::utf8_percent_encode(
-                &name,
-                percent_encoding::NON_ALPHANUMERIC,
-            )
-            .to_string();
-            let transfer_info = transfers.get(&name).map(|t| {
-                json!({
-                    "provider": t.provider,
-                    "url": t.url,
-                    "uploadedAt": t.uploaded_at,
-                })
-            });
-            files.push((
-                created_dt.timestamp_millis(),
-                json!({
-                    "name": name,
-                    "size": meta.len(),
-                    "createdAt": created_dt.to_rfc3339(),
-                    "path": format!("/downloads/{}", encoded),
-                    "transfer": transfer_info,
-                }),
-            ));
         }
+    }
+
+    let mut files = Vec::with_capacity(video_entries.len());
+    for (name, meta) in video_entries {
+        let created_dt: chrono::DateTime<chrono::Utc> = meta
+            .modified()
+            .or_else(|_| meta.created())
+            .map(Into::into)
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let encoded = percent_encoding::utf8_percent_encode(
+            &name,
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+        let transfer_info = transfers.get(&name).map(|t| {
+            json!({
+                "provider": t.provider,
+                "url": t.url,
+                "uploadedAt": t.uploaded_at,
+            })
+        });
+        let stem = Path::new(&name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&name);
+        let subs = find_subtitles_for_stem(&all_names, stem);
+        files.push((
+            created_dt.timestamp_millis(),
+            json!({
+                "name": name,
+                "size": meta.len(),
+                "createdAt": created_dt.to_rfc3339(),
+                "path": format!("/downloads/{}", encoded),
+                "transfer": transfer_info,
+                "subtitles": subs,
+            }),
+        ));
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));
     let out: Vec<Value> = files.into_iter().map(|(_, v)| v).collect();
@@ -788,34 +1031,165 @@ async fn video_subtitles_handler(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(&file_name);
-    let prefix = format!("{}.", base_name);
 
-    let mut subtitles = Vec::new();
+    let mut all_names = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&downloads_dir) {
-        for (idx, entry) in entries.flatten().enumerate() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(&prefix) && name.to_lowercase().ends_with(".vtt") {
-                let lang_raw = &name[prefix.len()..name.len() - 4];
-                let lang = if lang_raw.trim().is_empty() {
-                    format!("sub{}", idx + 1)
-                } else {
-                    lang_raw.trim().to_lowercase()
-                };
-                let encoded = percent_encoding::utf8_percent_encode(
-                    &name,
-                    percent_encoding::NON_ALPHANUMERIC,
-                )
-                .to_string();
-                subtitles.push(json!({
-                    "lang": lang,
-                    "label": subtitle_lang_label(&lang),
-                    "file": name,
-                    "src": format!("/downloads/{}", encoded),
-                }));
+        for entry in entries.flatten() {
+            if entry.path().is_file() {
+                all_names.push(entry.file_name().to_string_lossy().to_string());
             }
         }
     }
+    let subtitles = find_subtitles_for_stem(&all_names, base_name);
     (StatusCode::OK, Json(json!({ "success": true, "subtitles": subtitles })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadSubtitleQuery {
+    file: Option<String>,
+    format: Option<String>,
+    match_video: Option<String>,
+    offset: Option<f64>,
+}
+
+async fn download_subtitle_handler(
+    State(state): State<AppState>,
+    Query(q): Query<DownloadSubtitleQuery>,
+) -> Response {
+    let Some(file_param) = q.file else {
+        return (StatusCode::BAD_REQUEST, "Dosya parametresi gerekli.").into_response();
+    };
+    let downloads_dir = state.settings.read().await.downloads_dir.clone();
+    let Some((file_name, file_path)) = resolve_safe_file(&downloads_dir, &file_param) else {
+        return (StatusCode::BAD_REQUEST, "Geçersiz dosya.").into_response();
+    };
+    let low = file_name.to_lowercase();
+    if !low.ends_with(".vtt") && !low.ends_with(".srt") {
+        return (StatusCode::BAD_REQUEST, "Yalnızca altyazı dosyaları indirilebilir.").into_response();
+    }
+    let Ok(raw_text) = tokio::fs::read_to_string(&file_path).await else {
+        return (StatusCode::NOT_FOUND, "Altyazı dosyası bulunamadı.").into_response();
+    };
+
+    let want_srt = !q.format.as_deref().map(|f| f.eq_ignore_ascii_case("vtt")).unwrap_or(false);
+    let offset = q.offset.unwrap_or(0.0).clamp(-300.0, 300.0);
+    let match_video = q.match_video.as_deref().unwrap_or("1") != "0";
+
+    let (body, ext, content_type) = if want_srt {
+        (
+            subtitles::convert_to_srt(&raw_text, offset),
+            "srt",
+            "application/x-subrip; charset=utf-8",
+        )
+    } else {
+        (
+            subtitles::shift_vtt(&raw_text, offset),
+            "vtt",
+            "text/vtt; charset=utf-8",
+        )
+    };
+
+    let out_name = if match_video {
+        format!("{}.{}", video_stem_from_subtitle_name(&file_name), ext)
+    } else {
+        let base = file_name
+            .strip_suffix(".vtt")
+            .or_else(|| file_name.strip_suffix(".VTT"))
+            .or_else(|| file_name.strip_suffix(".srt"))
+            .or_else(|| file_name.strip_suffix(".SRT"))
+            .unwrap_or(&file_name);
+        format!("{}.{}", base, ext)
+    };
+
+    let safe_ascii: String = out_name
+        .chars()
+        .map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' })
+        .collect();
+    let encoded = percent_encoding::utf8_percent_encode(&out_name, percent_encoding::NON_ALPHANUMERIC);
+    let disp = format!("attachment; filename=\"{}\"; filename*=UTF-8''{}", safe_ascii, encoded);
+
+    let mut resp = Response::new(Body::from(body));
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(hv) = HeaderValue::from_str(&disp) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct DownloadSubsZipQuery {
+    files: Option<String>,
+    name: Option<String>,
+    offset: Option<f64>,
+}
+
+async fn download_subtitles_zip_handler(
+    State(state): State<AppState>,
+    Query(q): Query<DownloadSubsZipQuery>,
+) -> Response {
+    let Some(files_raw) = q.files.filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "Dosya listesi gerekli.").into_response();
+    };
+    let downloads_dir = state.settings.read().await.downloads_dir.clone();
+    let offset = q.offset.unwrap_or(0.0).clamp(-300.0, 300.0);
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut used_names: HashSet<String> = HashSet::new();
+
+    for raw_item in files_raw.split(',') {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((file_name, file_path)) = resolve_safe_file(&downloads_dir, item) else {
+            continue;
+        };
+        let low = file_name.to_lowercase();
+        if !low.ends_with(".vtt") && !low.ends_with(".srt") {
+            continue;
+        }
+        let Ok(raw_text) = tokio::fs::read_to_string(&file_path).await else {
+            continue;
+        };
+        let srt = subtitles::convert_to_srt(&raw_text, offset);
+        let mut entry_name = format!("{}.srt", video_stem_from_subtitle_name(&file_name));
+        if !used_names.insert(entry_name.clone()) {
+            let base = file_name
+                .strip_suffix(".vtt")
+                .or_else(|| file_name.strip_suffix(".srt"))
+                .unwrap_or(&file_name);
+            entry_name = format!("{}.srt", base);
+            used_names.insert(entry_name.clone());
+        }
+        entries.push((entry_name, srt.into_bytes()));
+    }
+
+    if entries.is_empty() {
+        return (StatusCode::NOT_FOUND, "İndirilecek altyazı bulunamadı.").into_response();
+    }
+
+    let zip_bytes = subtitles::build_store_zip(&entries);
+    let raw_zip_name = q.name.as_deref().unwrap_or("altyazilar_srt.zip");
+    let clean_zip: String = raw_zip_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    let zip_name = if clean_zip.to_lowercase().ends_with(".zip") {
+        clean_zip
+    } else if clean_zip.is_empty() {
+        "altyazilar_srt.zip".to_string()
+    } else {
+        format!("{}.zip", clean_zip)
+    };
+
+    let mut resp = Response::new(Body::from(zip_bytes));
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    if let Ok(hv) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", zip_name)) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+    }
+    resp
 }
 
 async fn video_thumbnail_handler(
@@ -854,7 +1228,12 @@ async fn video_thumbnail_handler(
         }
     }
 
-    serve_file_with_range(req, thumb_path, None).await
+    let mut resp = serve_file_with_range(req, thumb_path, None).await;
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    resp
 }
 
 async fn prepare_video_handler(
@@ -935,15 +1314,36 @@ fn delete_associated_files(downloads_dir: &str, file_name: &str, file_path: &Pat
         .and_then(|s| s.to_str())
         .unwrap_or("");
     if !stem.is_empty() {
-        let prefix = format!("{}.", stem);
-        if let Ok(entries) = std::fs::read_dir(downloads_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let low = name.to_lowercase();
-                if name.starts_with(&prefix) && (low.ends_with(".vtt") || low.ends_with(".srt")) {
-                    let _ = std::fs::remove_file(entry.path());
+        let sibling_mp4 = Path::new(downloads_dir).join(format!("{}.mp4", stem));
+        let sibling_ts = Path::new(downloads_dir).join(format!("{}.ts", stem));
+        let has_sibling_video = sibling_mp4.exists() || sibling_ts.exists();
+
+        if !has_sibling_video {
+            let prefix = format!("{}.", stem);
+            if let Ok(entries) = std::fs::read_dir(downloads_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if let Some(after) = name.strip_prefix(&prefix) {
+                        let low = after.to_lowercase();
+                        let lang_part = if low.ends_with(".vtt") || low.ends_with(".srt") {
+                            &after[..after.len() - 4]
+                        } else {
+                            continue;
+                        };
+                        if !lang_part.contains('.') {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
                 }
             }
+            let thumb_cache = Path::new(downloads_dir)
+                .join(".thumbnail-cache")
+                .join(format!("{}.jpg", stem));
+            let _ = std::fs::remove_file(thumb_cache);
+            let playable_cache = Path::new(downloads_dir)
+                .join(".playable-cache")
+                .join(format!("{}.playable.mp4", stem));
+            let _ = std::fs::remove_file(playable_cache);
         }
     }
     let mut transfers = load_transfers(downloads_dir);
@@ -1139,8 +1539,9 @@ async fn main() {
         .route("/extract-series-video", get(extract_series_video_handler))
         .route("/downloads-list", get(downloads_list_handler))
         .route("/download-file", get(download_file_handler))
+        .route("/download-subtitle", get(download_subtitle_handler))
+        .route("/download-subtitles-zip", get(download_subtitles_zip_handler))
         .route("/video-subtitles", get(video_subtitles_handler))
-        .route("/video-thumbnail", get(video_thumbnail_handler))
         .route("/prepare-video", get(prepare_video_handler))
         .route("/delete-file", post(delete_file_handler))
         .route("/delete-series", post(delete_series_handler))
@@ -1154,10 +1555,12 @@ async fn main() {
     let static_service = ServeDir::new(&config.static_dir);
 
     let app = Router::new()
+        .route("/api/video-thumbnail", get(video_thumbnail_handler))
         .nest("/api", api_router)
         .route("/downloads/*file", get(dynamic_downloads_handler))
         .route("/playable-cache/*file", get(dynamic_playable_cache_handler))
         .fallback_service(static_service)
+        .layer(middleware::from_fn(static_cache_and_guard_middleware))
         .layer(DefaultBodyLimit::max(25 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), basic_auth_middleware))
         .with_state(state);

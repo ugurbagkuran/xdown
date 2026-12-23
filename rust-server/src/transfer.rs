@@ -138,13 +138,15 @@ pub async fn upload_file_to_gofile(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Gofile HTTP {}: {}", status.as_u16(), &text[..text.len().min(200)]));
+        let preview: String = text.chars().take(200).collect();
+        return Err(format!("Gofile HTTP {}: {}", status.as_u16(), preview));
     }
 
     let val: Value =
         serde_json::from_str(&text).map_err(|e| format!("Gofile JSON hatası: {}", e))?;
     if val.get("status").and_then(|v| v.as_str()) != Some("ok") {
-        return Err(format!("Gofile hata yanıtı: {}", &text[..text.len().min(200)]));
+        let preview: String = text.chars().take(200).collect();
+        return Err(format!("Gofile hata yanıtı: {}", preview));
     }
     let download_page = val
         .get("data")
@@ -189,10 +191,11 @@ pub async fn upload_file_to_buzzheavier(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
+        let preview: String = text.chars().take(200).collect();
         return Err(format!(
             "Buzzheavier HTTP {}: {}",
             status.as_u16(),
-            &text[..text.len().min(200)]
+            preview
         ));
     }
 

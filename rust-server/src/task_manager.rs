@@ -2,7 +2,8 @@ use crate::config::{load_transfers, save_transfers, AppSettings, TransferRecord}
 use crate::decrypter::apply_decryption;
 use crate::ffmpeg::{convert_segments_to_mp4, mux_video_segments_and_audio_to_mp4};
 use crate::hls::analyze_url;
-use crate::http_client::{fetch_bytes, origin_from_url};
+use crate::http_client::{fetch_bytes, origin_from_url, DEFAULT_UA};
+use crate::scrapers::animeizle::{extract_anime_video, is_animeizle_url};
 use crate::scrapers::dizibal::extract_series_video;
 use crate::transfer::upload_file_with_fallback;
 use chrono::Utc;
@@ -37,6 +38,8 @@ pub struct TaskState {
     pub total: usize,
     pub completed: usize,
     pub failed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     pub status: String, // "preparing" | "waiting" | "running" | "completed" | "error" | "cancelled"
     pub logs: Vec<String>,
     pub output_path: String,
@@ -253,6 +256,25 @@ impl TaskManager {
                         *active += 1;
                     }
 
+                    struct ActiveSlotGuard {
+                        active_count: Arc<RwLock<usize>>,
+                        notify: Arc<Notify>,
+                    }
+                    impl Drop for ActiveSlotGuard {
+                        fn drop(&mut self) {
+                            let ac = self.active_count.clone();
+                            let n = self.notify.clone();
+                            tokio::spawn(async move {
+                                let mut a = ac.write().await;
+                                if *a > 0 {
+                                    *a -= 1;
+                                }
+                                drop(a);
+                                n.notify_one();
+                            });
+                        }
+                    }
+
                     {
                         let mut tasks = mgr.tasks.write().await;
                         if let Some(t) = tasks.get_mut(&job.task_id) {
@@ -262,16 +284,13 @@ impl TaskManager {
 
                     let mgr_c = mgr.clone();
                     tokio::spawn(async move {
+                        let _guard = ActiveSlotGuard {
+                            active_count: mgr_c.active_count.clone(),
+                            notify: mgr_c.notify.clone(),
+                        };
                         mgr_c
                             .run_task(job.task_id, job.urls, job.output_path, job.options, cancelled)
                             .await;
-                        {
-                            let mut active = mgr_c.active_count.write().await;
-                            if *active > 0 {
-                                *active -= 1;
-                            }
-                        }
-                        mgr_c.notify.notify_one();
                     });
                 } else {
                     tokio::select! {
@@ -302,6 +321,7 @@ impl TaskManager {
             total,
             completed: 0,
             failed: 0,
+            unit: None,
             status: "waiting".to_string(),
             logs: vec!["Görev kuyruğa eklendi. Sırasını bekliyor...".to_string()],
             output_path: output_path.to_string_lossy().to_string(),
@@ -362,6 +382,7 @@ impl TaskManager {
                 total: 0,
                 completed: 0,
                 failed: 0,
+                unit: None,
                 status: "preparing".to_string(),
                 logs: vec![format!(
                     "Sunucu arka plan kuyruğuna eklendi: {} ({}. Sezon {}. Bölüm)",
@@ -404,7 +425,12 @@ impl TaskManager {
                     if cancel_flag.load(Ordering::Relaxed) {
                         return;
                     }
-                    let streams = match extract_series_video(&mgr_c.client, &ep.url).await {
+                    let extract_res = if is_animeizle_url(&ep.url) {
+                        extract_anime_video(&mgr_c.client, &ep.url).await
+                    } else {
+                        extract_series_video(&mgr_c.client, &ep.url).await
+                    };
+                    let streams = match extract_res {
                         Ok(s) if !s.is_empty() => s,
                         Ok(_) => {
                             let mut tasks = mgr_c.tasks.write().await;
@@ -462,6 +488,78 @@ impl TaskManager {
                         return;
                     };
 
+                    let is_direct_mp4 = q_obj
+                        .m3u8_url
+                        .split('?')
+                        .next()
+                        .unwrap_or(&q_obj.m3u8_url)
+                        .to_lowercase()
+                        .ends_with(".mp4");
+
+                    if is_direct_mp4 {
+                        let subs: Vec<SubtitleInput> = chosen_stream
+                            .subtitles
+                            .iter()
+                            .map(|s| SubtitleInput {
+                                src: s.src.clone(),
+                                lang: s.lang.clone(),
+                                label: s.label.clone(),
+                                referer: s.referer.clone(),
+                            })
+                            .collect();
+
+                        {
+                            let mut tasks = mgr_c.tasks.write().await;
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if let Some(t) = tasks.get_mut(&task_id) {
+                                if t.status == "cancelled" {
+                                    return;
+                                }
+                                t.total = 0;
+                                t.unit = Some("MB".to_string());
+                                t.subtitles = subs.clone();
+                                t.status = "waiting".to_string();
+                                push_log(
+                                    t,
+                                    format!(
+                                        "Çözüldü ({} - {}): Direkt MP4 indirme kuyruğunda.",
+                                        chosen_stream.name, q_obj.resolution
+                                    ),
+                                );
+                            }
+                        }
+
+                        let options = TaskOptions {
+                            method: "direct_mp4".to_string(),
+                            key: String::new(),
+                            iv: String::new(),
+                            strip_bytes: 0,
+                            media_sequence: 0,
+                            audio_urls: Vec::new(),
+                            audio_method: "none".to_string(),
+                            audio_key: String::new(),
+                            audio_iv: String::new(),
+                            audio_strip_bytes: 0,
+                            audio_media_sequence: 0,
+                            concurrency: None,
+                            referer: q_obj.referer.clone(),
+                            subtitles: subs,
+                            auto_upload_transfer: auto_transfer,
+                            transfer_provider: tp_c,
+                        };
+
+                        mgr_c.queue.lock().await.push_back(QueuedTask {
+                            task_id,
+                            urls: vec![q_obj.m3u8_url.clone()],
+                            output_path,
+                            options,
+                        });
+                        mgr_c.notify.notify_one();
+                        return;
+                    }
+
                     let analysis = match analyze_url(
                         &mgr_c.client,
                         &q_obj.m3u8_url,
@@ -517,7 +615,13 @@ impl TaskManager {
 
                     {
                         let mut tasks = mgr_c.tasks.write().await;
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
                         if let Some(t) = tasks.get_mut(&task_id) {
+                            if t.status == "cancelled" {
+                                return;
+                            }
                             t.total = total;
                             t.subtitles = subs.clone();
                             t.status = "waiting".to_string();
@@ -622,13 +726,15 @@ impl TaskManager {
         let has_separate_audio = !options.audio_urls.is_empty();
         let total = urls.len() + options.audio_urls.len();
 
-        // Download subtitles
+        // Download subtitles (sanitized & deduplicated; cleaned up if video fails/cancels)
+        let mut written_sub_paths: Vec<PathBuf> = Vec::new();
         if !options.subtitles.is_empty() {
             let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
             let stem = output_path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("video");
+            let mut used_langs: HashMap<String, usize> = HashMap::new();
             for sub in &options.subtitles {
                 if sub.src.is_empty() || cancelled.load(Ordering::Relaxed) {
                     continue;
@@ -641,7 +747,27 @@ impl TaskManager {
                     "https://dizibal.org/"
                 };
                 let sub_org = origin_from_url(sub_ref);
-                let lang = if sub.lang.is_empty() { "tr" } else { &sub.lang };
+                let clean_lang: String = sub
+                    .lang
+                    .trim()
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(10)
+                    .collect();
+                let base_lang = if clean_lang.is_empty() {
+                    "tr".to_string()
+                } else {
+                    clean_lang
+                };
+                let cnt = used_langs.entry(base_lang.clone()).or_insert(0);
+                *cnt += 1;
+                let final_lang = if *cnt == 1 {
+                    base_lang
+                } else {
+                    format!("{}{}", base_lang, cnt)
+                };
+
                 match fetch_bytes(
                     &self.client,
                     &sub.src,
@@ -653,9 +779,10 @@ impl TaskManager {
                 .await
                 {
                     Ok(buf) => {
-                        let sub_file_name = format!("{}.{}.vtt", stem, lang);
+                        let sub_file_name = format!("{}.{}.vtt", stem, final_lang);
                         let sub_path = parent.join(&sub_file_name);
                         if tokio::fs::write(&sub_path, &buf).await.is_ok() {
+                            written_sub_paths.push(sub_path);
                             let mut tasks = self.tasks.write().await;
                             if let Some(t) = tasks.get_mut(&task_id) {
                                 push_log(t, format!("Altyazı kaydedildi: {}", sub_file_name));
@@ -665,7 +792,7 @@ impl TaskManager {
                     Err(e) => {
                         let mut tasks = self.tasks.write().await;
                         if let Some(t) = tasks.get_mut(&task_id) {
-                            push_log(t, format!("Altyazı hatası ({}): {}", lang, e));
+                            push_log(t, format!("Altyazı hatası ({}): {}", final_lang, e));
                         }
                     }
                 }
@@ -682,6 +809,265 @@ impl TaskManager {
         } else {
             output_path.with_extension("mp4")
         };
+
+        if options.method == "direct_mp4" {
+            let Some(media_url) = urls.first() else {
+                for sp in &written_sub_paths {
+                    let _ = tokio::fs::remove_file(sp).await;
+                }
+                let mut tasks = self.tasks.write().await;
+                if let Some(t) = tasks.get_mut(&task_id) {
+                    t.status = "error".to_string();
+                    push_log(t, "Direkt MP4 adresi boş.");
+                }
+                return;
+            };
+
+            let _permit = match self.global_http_sem.acquire().await {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+
+            let part_path = final_mp4_path.with_extension("mp4.part");
+            let mut downloaded: u64 = 0;
+            let mut expected_total: u64 = 0;
+            let mut attempt: usize = 0;
+            let mut last_err = String::new();
+            let mut finished_ok = false;
+
+            while attempt < 3 && !cancelled.load(Ordering::Relaxed) {
+                attempt += 1;
+                let mut req = self
+                    .client
+                    .get(media_url)
+                    .header(reqwest::header::USER_AGENT, DEFAULT_UA);
+                if !options.referer.is_empty() {
+                    req = req.header(reqwest::header::REFERER, &options.referer);
+                    if let Some(org) = origin_from_url(&options.referer) {
+                        req = req.header(reqwest::header::ORIGIN, org);
+                    }
+                }
+                if downloaded > 0 {
+                    req = req.header(reqwest::header::RANGE, format!("bytes={}-", downloaded));
+                }
+
+                let resp_res = tokio::time::timeout(Duration::from_secs(30), req.send()).await;
+                let mut resp = match resp_res {
+                    Ok(Ok(r)) if r.status().is_success() => r,
+                    Ok(Ok(r)) => {
+                        last_err = format!("MP4 HTTP hatası: {}", r.status().as_u16());
+                        if attempt < 3 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        continue;
+                    }
+                    Ok(Err(e)) => {
+                        last_err = format!("MP4 bağlantı hatası: {}", e);
+                        if attempt < 3 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = "MP4 yanıt zaman aşımı (30 sn).".to_string();
+                        if attempt < 3 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        continue;
+                    }
+                };
+
+                let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+                if downloaded > 0 && !is_partial {
+                    downloaded = 0;
+                }
+                if expected_total == 0 {
+                    if let Some(cl) = resp.content_length() {
+                        expected_total = if is_partial { downloaded + cl } else { cl };
+                    }
+                }
+                let total_mb = if expected_total > 0 {
+                    ((expected_total + 1_048_575) / 1_048_576).max(1) as usize
+                } else {
+                    0
+                };
+
+                if attempt == 1 {
+                    let mut tasks = self.tasks.write().await;
+                    if let Some(t) = tasks.get_mut(&task_id) {
+                        t.total = total_mb;
+                        t.completed = (downloaded / 1_048_576) as usize;
+                        t.unit = Some("MB".to_string());
+                        push_log(
+                            t,
+                            if total_mb > 0 {
+                                format!("Direkt MP4 indiriliyor ({} MB)...", total_mb)
+                            } else {
+                                "Direkt MP4 indiriliyor...".to_string()
+                            },
+                        );
+                    }
+                }
+
+                let file_res = if downloaded > 0 && is_partial {
+                    tokio::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&part_path)
+                        .await
+                } else {
+                    tokio::fs::File::create(&part_path).await
+                };
+                let mut file = match file_res {
+                    Ok(f) => f,
+                    Err(e) => {
+                        last_err = format!("Dosya oluşturma hatası: {}", e);
+                        break;
+                    }
+                };
+
+                let mut last_reported_bytes: u64 = downloaded;
+                let mut stream_broken = false;
+
+                loop {
+                    if cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_secs(30), resp.chunk()).await {
+                        Ok(Ok(Some(chunk))) => {
+                            if let Err(e) = file.write_all(&chunk).await {
+                                last_err = format!("Disk yazma hatası: {}", e);
+                                stream_broken = true;
+                                break;
+                            }
+                            downloaded += chunk.len() as u64;
+                            if downloaded - last_reported_bytes >= 512 * 1024 {
+                                last_reported_bytes = downloaded;
+                                let mb = (downloaded / 1_048_576) as usize;
+                                let mut tasks = self.tasks.write().await;
+                                if let Some(t) = tasks.get_mut(&task_id) {
+                                    t.completed = if total_mb > 0 { mb.min(total_mb) } else { mb };
+                                }
+                            }
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            last_err = format!("MP4 akış hatası: {}", e);
+                            stream_broken = true;
+                            break;
+                        }
+                        Err(_) => {
+                            last_err = "MP4 indirme zaman aşımı (30 sn veri gelmedi).".to_string();
+                            stream_broken = true;
+                            break;
+                        }
+                    }
+                }
+
+                let _ = file.flush().await;
+                drop(file);
+
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !stream_broken && downloaded > 0 && (expected_total == 0 || downloaded >= expected_total) {
+                    finished_ok = true;
+                    break;
+                }
+                if !stream_broken && expected_total > 0 && downloaded < expected_total {
+                    last_err = format!(
+                        "MP4 eksik indi ({} / {} MB).",
+                        downloaded / 1_048_576,
+                        expected_total / 1_048_576
+                    );
+                }
+                if attempt < 3 {
+                    let mut tasks = self.tasks.write().await;
+                    if let Some(t) = tasks.get_mut(&task_id) {
+                        push_log(t, format!("Yeniden deneniyor ({}/3): {}", attempt + 1, last_err));
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+
+            drop(_permit);
+
+            if cancelled.load(Ordering::Relaxed) {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                for sp in &written_sub_paths {
+                    let _ = tokio::fs::remove_file(sp).await;
+                }
+                let mut tasks = self.tasks.write().await;
+                if let Some(t) = tasks.get_mut(&task_id) {
+                    t.status = "cancelled".to_string();
+                    push_log(t, "Görev iptal edildi.");
+                }
+                return;
+            }
+
+            if !finished_ok {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                for sp in &written_sub_paths {
+                    let _ = tokio::fs::remove_file(sp).await;
+                }
+                let mut tasks = self.tasks.write().await;
+                if let Some(t) = tasks.get_mut(&task_id) {
+                    t.status = "error".to_string();
+                    push_log(
+                        t,
+                        if last_err.is_empty() {
+                            "MP4 indirilemedi.".to_string()
+                        } else {
+                            last_err
+                        },
+                    );
+                }
+                return;
+            }
+
+            if let Err(e) = tokio::fs::rename(&part_path, &final_mp4_path).await {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                let mut tasks = self.tasks.write().await;
+                if let Some(t) = tasks.get_mut(&task_id) {
+                    t.status = "error".to_string();
+                    push_log(t, format!("Dosya taşıma hatası: {}", e));
+                }
+                return;
+            }
+
+            let final_mb = ((downloaded + 1_048_575) / 1_048_576).max(1) as usize;
+            let total_mb = if expected_total > 0 {
+                ((expected_total + 1_048_575) / 1_048_576).max(1) as usize
+            } else {
+                final_mb
+            };
+            let out_name = final_mp4_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("video.mp4")
+                .to_string();
+            {
+                let mut tasks = self.tasks.write().await;
+                if let Some(t) = tasks.get_mut(&task_id) {
+                    t.total = total_mb;
+                    t.completed = t.total;
+                    t.status = "completed".to_string();
+                    t.output_path = final_mp4_path.to_string_lossy().to_string();
+                    t.output_name = out_name.clone();
+                    push_log(t, format!("Tamamlandı: {} ({} MB)", out_name, final_mb));
+                }
+            }
+
+            self.maybe_upload_transfer(
+                &task_id,
+                &final_mp4_path,
+                &options,
+                default_auto_transfer,
+                default_provider,
+            )
+            .await;
+            return;
+        }
         let ts_output_path = if is_mp4 {
             output_path.with_extension("ts")
         } else {
@@ -908,10 +1294,41 @@ impl TaskManager {
         if cancelled.load(Ordering::Relaxed) {
             let _ = std::fs::remove_dir_all(&temp_dir);
             let _ = std::fs::remove_file(&audio_ts_path);
+            for sp in &written_sub_paths {
+                let _ = tokio::fs::remove_file(sp).await;
+            }
             let mut tasks = self.tasks.write().await;
             if let Some(t) = tasks.get_mut(&task_id) {
                 t.status = "cancelled".to_string();
                 push_log(t, "Görev iptal edildi. Geçici dosyalar temizlendi.");
+            }
+            return;
+        }
+
+        // Verify enough segments actually succeeded before muxing
+        let (done_cnt, fail_cnt) = {
+            let tasks = self.tasks.read().await;
+            tasks
+                .get(&task_id)
+                .map(|t| (t.completed, t.failed))
+                .unwrap_or((0, 0))
+        };
+        if done_cnt == 0 || (total > 0 && fail_cnt * 100 > total * 15) {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            let _ = std::fs::remove_file(&audio_ts_path);
+            for sp in &written_sub_paths {
+                let _ = tokio::fs::remove_file(sp).await;
+            }
+            let mut tasks = self.tasks.write().await;
+            if let Some(t) = tasks.get_mut(&task_id) {
+                t.status = "error".to_string();
+                push_log(
+                    t,
+                    format!(
+                        "İndirme başarısız: {}/{} segment indirilemedi.",
+                        fail_cnt, total
+                    ),
+                );
             }
             return;
         }
@@ -1069,10 +1486,29 @@ impl TaskManager {
         // Release FFmpeg slot before optional cloud upload
         drop(_mux_permit);
 
+        self.maybe_upload_transfer(
+            &task_id,
+            &final_file_path,
+            &options,
+            default_auto_transfer,
+            default_provider,
+        )
+        .await;
+    }
+
+    async fn maybe_upload_transfer(
+        &self,
+        task_id: &str,
+        final_file_path: &Path,
+        options: &TaskOptions,
+        default_auto_transfer: bool,
+        default_provider: String,
+    ) {
         let should_upload = options.auto_upload_transfer.unwrap_or(default_auto_transfer);
         if should_upload && final_file_path.exists() {
             let provider = options
                 .transfer_provider
+                .clone()
                 .unwrap_or(default_provider);
             let file_name = final_file_path
                 .file_name()
@@ -1080,17 +1516,17 @@ impl TaskManager {
                 .unwrap_or("video.mp4")
                 .to_string();
             let downloads_dir = self.settings.read().await.downloads_dir.clone();
-            let size = std::fs::metadata(&final_file_path).map(|m| m.len()).unwrap_or(0);
+            let size = std::fs::metadata(final_file_path).map(|m| m.len()).unwrap_or(0);
 
             {
                 let mut tasks = self.tasks.write().await;
-                if let Some(t) = tasks.get_mut(&task_id) {
+                if let Some(t) = tasks.get_mut(task_id) {
                     t.transfer_status = Some("uploading".to_string());
                     push_log(t, format!("Bulut transfere yükleniyor ({})...", provider));
                 }
             }
 
-            match upload_file_with_fallback(&self.client, &final_file_path, &file_name, &provider).await {
+            match upload_file_with_fallback(&self.client, final_file_path, &file_name, &provider).await {
                 Ok((used_provider, link)) => {
                     let mut records = load_transfers(&downloads_dir);
                     records.insert(
@@ -1106,7 +1542,7 @@ impl TaskManager {
                     save_transfers(&downloads_dir, &records);
 
                     let mut tasks = self.tasks.write().await;
-                    if let Some(t) = tasks.get_mut(&task_id) {
+                    if let Some(t) = tasks.get_mut(task_id) {
                         t.transfer_status = Some("completed".to_string());
                         t.transfer_provider = Some(used_provider);
                         t.transfer_url = Some(link.clone());
@@ -1115,7 +1551,7 @@ impl TaskManager {
                 }
                 Err(e) => {
                     let mut tasks = self.tasks.write().await;
-                    if let Some(t) = tasks.get_mut(&task_id) {
+                    if let Some(t) = tasks.get_mut(task_id) {
                         t.transfer_status = Some("error".to_string());
                         push_log(t, format!("Transfer yükleme hatası: {}", e));
                     }
