@@ -102,6 +102,8 @@ pub struct SeriesQuality {
     pub m3u8_url: String,
     pub audio_url: Option<String>,
     pub referer: String,
+    #[serde(default)]
+    pub direct_mp4: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +114,8 @@ pub struct SeriesStream {
     pub audio_url: Option<String>,
     pub qualities: Vec<SeriesQuality>,
     pub subtitles: Vec<SubtitleTrack>,
+    #[serde(default)]
+    pub hardsub: bool,
 }
 
 fn parse_episodes_from_season_html(
@@ -610,6 +614,7 @@ pub async fn extract_series_video(client: &Client, url: &str) -> Result<Vec<Seri
                         m3u8_url: v_uri.clone(),
                         audio_url: Some(aud_uri.clone()),
                         referer: iframe_url.clone(),
+                        direct_mp4: false,
                     })
                     .collect();
 
@@ -619,6 +624,7 @@ pub async fn extract_series_video(client: &Client, url: &str) -> Result<Vec<Seri
                     audio_url: Some(aud_uri),
                     qualities,
                     subtitles: subtitles.clone(),
+                    hardsub: false,
                 });
             }
 
@@ -648,6 +654,7 @@ pub async fn extract_series_video(client: &Client, url: &str) -> Result<Vec<Seri
                 m3u8_url: v_uri,
                 audio_url: None,
                 referer: iframe_url.clone(),
+                direct_mp4: false,
             })
             .collect();
 
@@ -657,6 +664,7 @@ pub async fn extract_series_video(client: &Client, url: &str) -> Result<Vec<Seri
             audio_url: None,
             qualities,
             subtitles,
+            hardsub: false,
         }]);
     }
 
@@ -679,7 +687,9 @@ pub async fn extract_series_video(client: &Client, url: &str) -> Result<Vec<Seri
             m3u8_url: stream_url,
             audio_url: None,
             referer: iframe_url,
+            direct_mp4: false,
         }],
         subtitles,
+        hardsub: false,
     }])
 }

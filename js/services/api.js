@@ -182,6 +182,10 @@ export async function apiGetStorageInfo() {
   return fetchJson("/api/storage-info", {}, 10000);
 }
 
+export async function apiResetEgress() {
+  return fetchJson("/api/egress-reset", { method: "POST" }, 10000);
+}
+
 export async function apiUploadTransfer(file, provider = "") {
   return fetchJson("/api/upload-transfer", {
     method: "POST",

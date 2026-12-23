@@ -1,5 +1,7 @@
 use crate::config::{load_transfers, save_transfers, TransferRecord};
+use crate::egress::EgressTracker;
 use chrono::Utc;
+use futures_util::StreamExt;
 use reqwest::multipart::{Form, Part};
 use reqwest::{Body, Client};
 use serde::Serialize;
@@ -44,6 +46,7 @@ impl TransferManager {
         downloads_dir: String,
         file_name: String,
         preferred_provider: String,
+        egress: Option<EgressTracker>,
     ) -> Result<TransferJob, String> {
         let file_path = Path::new(&downloads_dir).join(&file_name);
         let meta = tokio::fs::metadata(&file_path)
@@ -69,7 +72,14 @@ impl TransferManager {
         let mgr = self.clone();
         let job_id_c = job_id.clone();
         tokio::spawn(async move {
-            let res = upload_file_with_fallback(&client, &file_path, &file_name, &preferred_provider).await;
+            let res = upload_file_with_fallback(
+                &client,
+                &file_path,
+                &file_name,
+                &preferred_provider,
+                egress,
+            )
+            .await;
             let mut jobs = mgr.jobs.write().await;
             match res {
                 Ok((used_provider, link)) => {
@@ -108,10 +118,20 @@ impl TransferManager {
     }
 }
 
+fn counted_file_body(file: File, egress: Option<EgressTracker>) -> Body {
+    let stream = ReaderStream::with_capacity(file, 64 * 1024).inspect(move |res| {
+        if let (Some(ref tracker), Ok(bytes)) = (&egress, res) {
+            tracker.add_bytes(bytes.len() as u64);
+        }
+    });
+    Body::wrap_stream(stream)
+}
+
 pub async fn upload_file_to_gofile(
     client: &Client,
     file_path: &Path,
     file_name: &str,
+    egress: Option<EgressTracker>,
 ) -> Result<String, String> {
     let file = File::open(file_path)
         .await
@@ -122,8 +142,7 @@ pub async fn upload_file_to_gofile(
         .map_err(|e| format!("Metadata hatası: {}", e))?
         .len();
 
-    let stream = ReaderStream::with_capacity(file, 64 * 1024);
-    let body = Body::wrap_stream(stream);
+    let body = counted_file_body(file, egress);
     let part = Part::stream_with_length(body, size).file_name(file_name.to_string());
     let form = Form::new().part("file", part);
 
@@ -160,6 +179,7 @@ pub async fn upload_file_to_buzzheavier(
     client: &Client,
     file_path: &Path,
     file_name: &str,
+    egress: Option<EgressTracker>,
 ) -> Result<String, String> {
     let file = File::open(file_path)
         .await
@@ -176,8 +196,7 @@ pub async fn upload_file_to_buzzheavier(
     );
     let url = format!("https://w.buzzheavier.com/{}", encoded_name);
 
-    let stream = ReaderStream::with_capacity(file, 64 * 1024);
-    let body = Body::wrap_stream(stream);
+    let body = counted_file_body(file, egress);
 
     let resp = client
         .put(&url)
@@ -214,6 +233,7 @@ pub async fn upload_file_with_fallback(
     file_path: &Path,
     file_name: &str,
     preferred_provider: &str,
+    egress: Option<EgressTracker>,
 ) -> Result<(String, String), String> {
     let order = if preferred_provider.eq_ignore_ascii_case("buzzheavier") {
         ["buzzheavier", "gofile"]
@@ -224,8 +244,10 @@ pub async fn upload_file_with_fallback(
     let mut last_err = String::new();
     for provider in order {
         let res = match provider {
-            "gofile" => upload_file_to_gofile(client, file_path, file_name).await,
-            "buzzheavier" => upload_file_to_buzzheavier(client, file_path, file_name).await,
+            "gofile" => upload_file_to_gofile(client, file_path, file_name, egress.clone()).await,
+            "buzzheavier" => {
+                upload_file_to_buzzheavier(client, file_path, file_name, egress.clone()).await
+            }
             _ => continue,
         };
         match res {

@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=5.5" />
+  <link rel="stylesheet" href="style.css?v=6.0" />
 </head>
 <body>
   <header class="topbar">
@@ -72,8 +72,8 @@
     <!-- ARA & İNDİR -->
     <section id="view-discover" class="hidden">
       <div class="discover-head">
-        <h1 class="page-h1">Ara &amp; Sunucuya İndir</h1>
-        <p class="page-lead">Seçtiğin film, dizi veya anime doğrudan sunucu diskine iner; telefonunun kotasını harcamaz. İndirme bitince tarayıcıdan izle veya cihazına indir.</p>
+        <h1 class="page-h1">Ara &amp; İndir</h1>
+        <p class="page-lead">Animeler gömülü Türkçe altyazılı direkt MP4 gelir; sunucu kotanı harcamadan doğrudan izleyip indirebilirsin. Film ve dizilerde ise istersen sunucu diskine, istersen Cloudflare Relay ile 0 MB kota kullanarak cihazına indirebilirsin.</p>
 
         <form class="big-search-form" id="discover-form">
           <input type="text" id="discover-input" class="big-search-input" placeholder="Film, dizi veya anime adı..." autocomplete="off" spellcheck="false" />
@@ -99,7 +99,7 @@
     <section id="view-queue" class="hidden">
       <div class="discover-head">
         <h1 class="page-h1">Kuyruk</h1>
-        <p class="page-lead">Sunucuda devam eden indirmeler ve cihazına almaya hazır dosyalar.</p>
+        <p class="page-lead">Sunucuda devam eden indirmeler, cihazına direkt inen dosyalar ve aylık sunucu çıkış (egress) sayacı.</p>
         <div class="storage-row">
           <div class="storage-top">
             <span id="q-dir-label">Sunucu diski</span>
@@ -109,8 +109,18 @@
             <div id="q-storage-fill" class="storage-fill" style="width:0%"></div>
           </div>
         </div>
+        <div class="storage-row" style="margin-top:14px;">
+          <div class="storage-top">
+            <span id="q-egress-label">Aylık sunucu çıkışı (Egress)</span>
+            <span id="q-egress-text">—</span>
+          </div>
+          <div class="storage-track">
+            <div id="q-egress-fill" class="storage-fill" style="width:0%"></div>
+          </div>
+        </div>
       </div>
 
+      <div id="q-client-area"></div>
       <div id="q-batch-area"></div>
 
       <div class="section-label">
@@ -133,13 +143,47 @@
     <section id="view-settings" class="hidden">
       <div class="discover-head">
         <h1 class="page-h1">Ayarlar</h1>
-        <p class="page-lead">Sunucu klasörü, paralellik ve bulut aktarım tercihleri.</p>
+        <p class="page-lead">Sunucu klasörü, sıfır kota (Cloudflare Relay), paralellik ve oynatıcı tercihleri.</p>
+      </div>
+
+      <div class="settings-section">
+        <div>
+          <h3>Sıfır Kota &amp; Relay (Cloudflare Worker)</h3>
+          <p>Azure'da sunucudan çıkan her veri (indirme, izleme ve bulut yüklemesi) aylık 100 GB çıkış kotasından düşer. Ücretsiz Cloudflare Worker Relay ile film/dizileri 0 MB sunucu kotasıyla doğrudan cihazına indirebilirsin.</p>
+        </div>
+        <div class="settings-fields">
+          <div class="relay-box">
+            <div class="mono" style="font-size:11px;color:var(--ink-2);" id="set-egress-summary">Aylık çıkış: yükleniyor...</div>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-reset-egress">Sayacı Sıfırla</button>
+          </div>
+          <div class="field">
+            <label for="set-egress-limit">Aylık kota uyarı limiti (GB)</label>
+            <input id="set-egress-limit" type="number" min="1" max="100000" step="1" class="mono" placeholder="100" />
+          </div>
+          <div class="field">
+            <label for="set-relay-url">Cloudflare Worker Relay URL</label>
+            <input id="set-relay-url" type="text" class="mono" placeholder="https://xdown-relay.kullanici.workers.dev" />
+          </div>
+          <div class="field">
+            <label for="set-relay-token">Relay gizli anahtarı (opsiyonel)</label>
+            <input id="set-relay-token" type="text" class="mono" placeholder="Worker RELAY_SECRET değeri" autocomplete="off" />
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-outline btn-sm" id="btn-test-relay">Relay'i Test Et</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-copy-worker">Worker Kodunu Kopyala</button>
+          </div>
+          <div class="relay-note">
+            <span>1. Ücretsiz Cloudflare hesabı aç → Workers &amp; Pages → Create Worker.</span>
+            <span>2. <strong>Worker Kodunu Kopyala</strong> ile kodu yapıştırıp Deploy et (günde 100k istek / sınırsız trafik ücretsiz).</span>
+            <span>3. URL'yi yukarıya yapıştır → <strong>Test Et</strong> → <strong>Kaydet</strong>.</span>
+          </div>
+        </div>
       </div>
 
       <div class="settings-section">
         <div>
           <h3>Depolama</h3>
-          <p>İndirilen tüm film ve diziler bu sunucu klasöründe saklanır ve kütüphanede listelenir.</p>
+          <p>Sunucuya indirilen tüm film, dizi ve animeler bu klasörde saklanır ve kütüphanede listelenir.</p>
         </div>
         <div class="settings-fields">
           <div class="field">
@@ -185,7 +229,7 @@
       <div class="settings-section">
         <div>
           <h3>Bulut Aktarım &amp; Oynatıcı</h3>
-          <p>Transfer linki oluşturduğunda dosyayı telefonuna Azure 100 GB kotanı harcamadan indirebilirsin.</p>
+          <p>Dosyayı harici paylaşım linkine yükler. Not: Sunucudan yapılan her yükleme aylık çıkış kotasından düşer; 0 MB kota için yukarıdaki Sıfır Kota Relay / Direkt İndir seçeneğini kullan.</p>
         </div>
         <div class="settings-fields">
           <div class="field">
@@ -210,7 +254,7 @@
             <input type="checkbox" id="set-auto-link" />
             <div>
               <strong>Bittiğinde otomatik transfer linki oluştur</strong>
-              <span>Dosya sunucudan stream edilerek yüklenir, hazır link kütüphanede durur.</span>
+              <span>Dosya sunucudan stream edilerek yüklenir (egress kotasını kullanır).</span>
             </div>
           </label>
           <label class="check-row">
@@ -239,6 +283,6 @@
   <div id="confirm-root"></div>
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script src="app.js?v=5.5" type="module"></script>
+  <script src="app.js?v=6.0" type="module"></script>
 </body>
 </html>

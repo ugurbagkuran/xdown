@@ -1,6 +1,7 @@
 import {
   apiGetHealth,
   apiGetStorageInfo,
+  apiResetEgress,
   apiGetDownloadsList,
   apiSearch,
   apiExtractPlayer,
@@ -22,7 +23,14 @@ import {
   apiGetTransferStatus,
   subtitleDownloadUrl,
   subtitlesZipUrl,
-} from "./js/services/api.js?v=5.5";
+} from "./js/services/api.js?v=6.0";
+import {
+  CLOUDFLARE_WORKER_SOURCE,
+  buildRelayUrl,
+  normalizeRelayBase,
+  startClientHlsDownload,
+  testRelayConnection,
+} from "./js/services/directDownload.js?v=6.0";
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -57,13 +65,18 @@ const state = {
   files: [],
   seriesIndex: new Map(),
   tasks: [],
+  clientTasks: [],
+  clientAborts: new Map(),
   hiddenFinishedTaskIds: new Set(),
   expandedBatches: new Set(),
   lastCompletedCount: -1,
   queuePollTimer: null,
+  queuePollSeq: 0,
   searchDebounce: null,
   searchSeq: 0,
   searchAbort: null,
+  modalSessionId: 0,
+  openLibraryItemId: null,
   playerSessionId: 0,
   playerBlobUrls: [],
   activeConfirmCancel: null,
@@ -188,7 +201,7 @@ function toast(msg, opts = {}) {
 
 function applyTheme(theme) {
   state.theme = theme === "light" ? "light" : "dark";
-  localStorage.setItem("xdown_theme", state.theme);
+  lsSet("xdown_theme", state.theme);
   document.documentElement.setAttribute("data-theme", state.theme);
   $("#theme-toggle").textContent = state.theme === "dark" ? "Açık" : "Koyu";
   const meta = $('meta[name="theme-color"]');
@@ -214,6 +227,7 @@ function switchTab(tab) {
   } else if (tab === "settings") {
     refreshSettings();
     refreshHealth();
+    refreshStorage();
   }
   renderChrome();
 }
@@ -248,7 +262,7 @@ function buildLibraryEntries() {
         .sort((a, b) => a.season - b.season || a.episode - b.episode);
       let target = eps[0];
       try {
-        const saved = JSON.parse(localStorage.getItem(`series_prog_${meta.key}`) || "null");
+        const saved = JSON.parse(lsGet(`series_prog_${meta.key}`, "null"));
         if (saved && saved.fileName) {
           const idx = eps.findIndex((e) => e.name === saved.fileName);
           if (idx !== -1) {
@@ -301,47 +315,84 @@ function buildLibraryEntries() {
   return entries;
 }
 
+function updateEgressUi(data) {
+  if (!data || typeof data.egressBytes !== "number") return;
+  const month = data.egressMonth || "";
+  const usedFmt = data.egressFormatted || fmtBytes(data.egressBytes);
+  const limitGb = Number(data.egressLimitGb) || 100;
+  const pct = Math.max(0, Number(data.egressPercent) || 0);
+  const clampedPct = Math.min(100, pct);
+
+  const labelEl = $("#q-egress-label");
+  if (labelEl) labelEl.textContent = `Aylık sunucu çıkışı (${month || "bu ay"})`;
+  const txtEl = $("#q-egress-text");
+  if (txtEl) txtEl.textContent = `${usedFmt} / ${limitGb} GB (%${pct.toFixed(1)})`;
+  const fillEl = $("#q-egress-fill");
+  if (fillEl) {
+    fillEl.style.width = `${clampedPct}%`;
+    fillEl.classList.toggle("danger", pct >= 85);
+    fillEl.classList.toggle("warn", pct >= 65 && pct < 85);
+  }
+  const sumEl = $("#set-egress-summary");
+  if (sumEl) sumEl.textContent = `Aylık çıkış (${month || "bu ay"}): ${usedFmt} / ${limitGb} GB (%${pct.toFixed(1)})`;
+}
+
 function renderChrome() {
   const freeLabel = state.storage && state.storage.freeFormatted ? `${state.storage.freeFormatted} boş` : "—";
-  $("#top-free").textContent = freeLabel;
+  const egressInfo = state.storage && typeof state.storage.egressBytes === "number"
+    ? ` · Çıkış ${state.storage.egressFormatted || fmtBytes(state.storage.egressBytes)}/${state.storage.egressLimitGb || 100}G`
+    : "";
+  $("#top-free").textContent = `${freeLabel}${egressInfo}`;
 
   const dir = (state.storage && state.storage.downloadsDir) || (state.health && state.health.downloadsDir) || "/opt/xdown/downloads";
-  $("#discover-note").textContent = `Hedef: ${dir} · ${freeLabel !== "—" ? `${freeLabel} · ` : ""}Tarayıcıyı kapatsan da sunucuda devam eder`;
+  $("#discover-note").textContent = `Hedef: ${dir} · ${freeLabel !== "—" ? `${freeLabel} · ` : ""}Tarayıcıyı kapatsan da sunucu görevleri devam eder`;
   $("#q-dir-label").textContent = `Sunucu diski (${dir})`;
 
   if (state.health && state.health.runtime) {
     $("#top-runtime").textContent = `${state.health.runtime} v${state.health.version || ""}`.trim();
   }
 
-  const active = state.tasks.filter((t) => ACTIVE_STATUSES.has(t.status) || t.transferStatus === "uploading");
-  const label = active.length > 0 ? `(${active.length})` : "";
+  const activeServer = state.tasks.filter((t) => ACTIVE_STATUSES.has(t.status) || t.transferStatus === "uploading");
+  const activeClient = state.clientTasks.filter((t) => t.status === "running");
+  const totalActiveCount = activeServer.length + activeClient.length;
+  const label = totalActiveCount > 0 ? `(${totalActiveCount})` : "";
   $("#nav-q-count").textContent = label;
   $("#bnav-q-count").textContent = label;
 
   const strip = $("#queue-strip");
-  const showStrip = active.length > 0 && state.tab !== "queue";
+  const showStrip = totalActiveCount > 0 && state.tab !== "queue";
   strip.classList.toggle("hidden", !showStrip);
   if (showStrip) {
-    const { batches } = buildQueueBatches(state.tasks);
-    const activeBatch = batches.find((b) => b.isActive);
-    if (activeBatch) {
-      const sTag = `S${String(activeBatch.season).padStart(2, "0")}`;
-      $("#strip-fill").style.width = `${activeBatch.progressPct}%`;
-      const runCnt = activeBatch.runningTasks.length;
-      $("#strip-text").textContent = `${activeBatch.title} ${sTag} — ${activeBatch.completedCount}/${activeBatch.totalCount} bitti · %${activeBatch.progressPct}${runCnt > 0 ? ` · ${runCnt} iniyor` : ""}`;
-      $("#strip-meta").textContent = "Toplu Takibi Gör →";
-    } else {
-      const lead = active[0];
+    if (activeClient.length > 0 && activeServer.length === 0) {
+      const lead = activeClient[0];
       const pct = lead.total > 0 ? Math.min(100, Math.round((lead.completed / lead.total) * 100)) : 0;
       $("#strip-fill").style.width = `${pct}%`;
-      const lastLog = Array.isArray(lead.logs) && lead.logs.length > 0 ? lead.logs[lead.logs.length - 1] : "";
-      const progTxt = lead.total > 0
-        ? `%${pct}`
-        : lead.completed > 0
-          ? `${lead.completed} ${lead.unit || "MB"}`
-          : statusLabel(lead.status);
-      $("#strip-text").textContent = `Sunucuya iniyor: ${lead.outputName || "Görev"} — ${progTxt}${lastLog ? ` · ${lastLog}` : ""}`;
-      $("#strip-meta").textContent = active.length > 1 ? `+${active.length - 1} daha · Kuyruğu Gör →` : "Kuyruğu Gör →";
+      $("#strip-text").textContent = `Cihaza direkt (0 MB): ${lead.outputName} — %${pct} (${fmtBytes(lead.bytes || 0)})`;
+      $("#strip-meta").textContent = activeClient.length > 1 ? `+${activeClient.length - 1} daha · Kuyruğu Gör →` : "Kuyruğu Gör →";
+    } else {
+      const { batches } = buildQueueBatches(state.tasks);
+      const activeBatch = batches.find((b) => b.isActive);
+      if (activeBatch) {
+        const sTag = `S${String(activeBatch.season).padStart(2, "0")}`;
+        $("#strip-fill").style.width = `${activeBatch.progressPct}%`;
+        const runCnt = activeBatch.runningTasks.length;
+        $("#strip-text").textContent = `${activeBatch.title} ${sTag} — ${activeBatch.completedCount}/${activeBatch.totalCount} bitti · %${activeBatch.progressPct}${runCnt > 0 ? ` · ${runCnt} iniyor` : ""}`;
+        $("#strip-meta").textContent = "Toplu Takibi Gör →";
+      } else {
+        const lead = activeServer[0];
+        const pct = lead.total > 0 ? Math.min(100, Math.round((lead.completed / lead.total) * 100)) : 0;
+        $("#strip-fill").style.width = `${pct}%`;
+        const lastLog = Array.isArray(lead.logs) && lead.logs.length > 0 ? lead.logs[lead.logs.length - 1] : "";
+        const progTxt = lead.transferStatus === "uploading"
+          ? "Buluta yükleniyor"
+          : lead.total > 0
+            ? `%${pct}`
+            : lead.completed > 0
+              ? `${lead.completed} ${lead.unit || "MB"}`
+              : statusLabel(lead.status);
+        $("#strip-text").textContent = `Sunucuya iniyor: ${lead.outputName || "Görev"} — ${progTxt}${lastLog ? ` · ${lastLog}` : ""}`;
+        $("#strip-meta").textContent = totalActiveCount > 1 ? `+${totalActiveCount - 1} daha · Kuyruğu Gör →` : "Kuyruğu Gör →";
+      }
     }
   }
 
@@ -351,6 +402,7 @@ function renderChrome() {
     $("#q-storage-fill").style.width = `${pct}%`;
     $("#q-storage-text").textContent = `${fmtBytes(used)} / ${state.storage.totalDiskFormatted} (${state.storage.freeFormatted} boş)`;
   }
+  updateEgressUi(state.storage || state.health);
 }
 
 function renderHero(entries) {
@@ -443,7 +495,9 @@ function renderLibrary() {
             <span class="mono index-col-size" style="font-size:12px;color:var(--ink-2);">${fmtBytes(item.size)}</span>
             <div class="index-actions">
               <button type="button" class="action-link" data-play="${esc(item.id)}">İzle</button>
-              <a class="action-link muted" href="/api/download-file?file=${encodeURIComponent(item.fileName)}" download="${esc(item.fileName)}">Cihaza İndir</a>
+              ${item.type === "series"
+                ? `<button type="button" class="action-link muted" data-open="${esc(item.id)}">Bölümler</button>`
+                : `<a class="action-link muted" href="/api/download-file?file=${encodeURIComponent(item.fileName)}" download="${esc(item.fileName)}">Cihaza İndir</a>`}
               <button type="button" class="action-link muted" data-open="${esc(item.id)}">···</button>
             </div>
           </div>
@@ -471,7 +525,9 @@ function renderLibrary() {
                 <div class="poster-sub">Sunucuda · ${esc(item.subLine)}</div>
                 <div class="poster-actions">
                   <button type="button" class="action-link" data-play="${esc(item.id)}">İzle</button>
-                  <a class="action-link muted" href="/api/download-file?file=${encodeURIComponent(item.fileName)}" download="${esc(item.fileName)}">Cihaza İndir</a>
+                  ${item.type === "series"
+                    ? `<button type="button" class="action-link muted" data-open="${esc(item.id)}">Bölümler</button>`
+                    : `<a class="action-link muted" href="/api/download-file?file=${encodeURIComponent(item.fileName)}" download="${esc(item.fileName)}">Cihaza İndir</a>`}
                   <button type="button" class="action-link muted end" data-open="${esc(item.id)}">···</button>
                 </div>
               </div>
@@ -519,11 +575,11 @@ function renderDiscover() {
 
   if (!state.discoverSearched) {
     countEl.textContent = "Arama bekleniyor";
-    wrap.innerHTML = `<div class="empty"><p>Yukarıdan bir film, dizi veya anime adı yazıp ara. Üç kaynak aynı anda taranır; seçtiğin içerik doğrudan sunucuya iner.</p></div>`;
+    wrap.innerHTML = `<div class="empty"><p>Yukarıdan bir film, dizi veya anime adı yazıp ara. Üç kaynak aynı anda taranır; animeler gömülü Türkçe altyazılı direkt MP4 gelir.</p></div>`;
     return;
   }
 
-  const filtered = state.discoverType === "all"
+  let filtered = state.discoverType === "all"
     ? all
     : all.filter((x) => (x.type || "movie") === state.discoverType);
 
@@ -557,9 +613,9 @@ function renderDiscover() {
               <div class="poster-title">${esc(item.title)}</div>
               <span class="poster-year">${esc(item.year || "")}</span>
             </div>
-            <div class="poster-sub">${esc(typeLabel(itType))}${item.rating ? ` · ★ ${esc(item.rating)}` : ""}</div>
+            <div class="poster-sub">${esc(typeLabel(itType))}${item.rating ? ` · ★ ${esc(item.rating)}` : ""}${itType === "anime" ? " · Gömülü TR" : ""}</div>
             <div class="poster-actions">
-              <button type="button" class="action-link">${itType === "movie" ? "Sunucuya İndir" : "Bölüm Seç"}</button>
+              <button type="button" class="action-link">${itType === "movie" ? "İndir / Seç" : "Bölüm Seç"}</button>
             </div>
           </div>
         </article>
@@ -582,7 +638,8 @@ function renderDiscover() {
   });
 }
 
-function statusLabel(status) {
+function statusLabel(status, transferStatus = "") {
+  if (transferStatus === "uploading") return "Buluta yükleniyor";
   if (status === "preparing") return "Kaynak çözülüyor";
   if (status === "waiting") return "Sırada";
   if (status === "running") return "Sunucuya iniyor";
@@ -608,7 +665,6 @@ function buildQueueBatches(visibleTasks) {
       groups.set(key, {
         key,
         title: meta.seriesName,
-        subtitles: Array.isArray(file.subtitles) ? file.subtitles : [],
         season: meta.season,
         items: [],
       });
@@ -668,7 +724,57 @@ function buildQueueBatches(visibleTasks) {
   return { batches, batchedIds };
 }
 
+function renderClientQueue() {
+  const area = $("#q-client-area");
+  if (!area) return;
+  if (!state.clientTasks.length) {
+    area.innerHTML = "";
+    return;
+  }
+  const hasDone = state.clientTasks.some((t) => t.status !== "running");
+  area.innerHTML = `
+    <div class="section-label">
+      <span>Cihaza Direkt İndirmeler · 0 MB Kota (${state.clientTasks.length})</span>
+      ${hasDone ? `<button type="button" class="btn-ghost mono" style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;" data-client-clear="1">Temizle</button>` : ""}
+    </div>
+    ${state.clientTasks.map((ct) => {
+      const pct = ct.status === "completed" ? 100 : (ct.total > 0 ? Math.min(100, Math.round((ct.completed / ct.total) * 100)) : 0);
+      const stLabel = ct.status === "running"
+        ? "Cihaza iniyor (0 MB sunucu)"
+        : ct.status === "completed"
+          ? "Cihaza indirildi"
+          : ct.status === "cancelled"
+            ? "İptal edildi"
+            : "Hata";
+      return `
+        <div class="q-row">
+          <div class="q-main">
+            <div class="q-title">${esc(ct.outputName)}</div>
+            <div class="q-meta">
+              <span class="${ct.status === "error" ? "err" : ""}">${esc(stLabel)}</span>
+              ${ct.total > 0 ? `<span>·</span><span>${ct.completed} / ${ct.total} parça</span>` : ""}
+              ${ct.bytes > 0 ? `<span>·</span><span>${fmtBytes(ct.bytes)}</span>` : ""}
+              ${ct.log ? `<span>·</span><span>${esc(ct.log)}</span>` : ""}
+            </div>
+            ${ct.status === "running" ? `
+              <div class="q-progress">
+                <span class="line-track"><span class="line-fill" style="width:${pct}%"></span></span>
+                <span class="mono" style="font-size:11px;min-width:34px;text-align:right;">%${pct}</span>
+              </div>
+            ` : ""}
+          </div>
+          <div class="q-actions">
+            ${ct.status === "running" ? `<button type="button" class="btn btn-danger btn-sm" data-client-cancel="${esc(ct.id)}">İptal</button>` : ""}
+          </div>
+        </div>
+      `;
+    }).join("")}
+  `;
+}
+
 function renderQueue() {
+  renderClientQueue();
+
   const visible = state.tasks.filter((t) => !(FINISHED_STATUSES.has(t.status) && t.transferStatus !== "uploading" && state.hiddenFinishedTaskIds.has(t.id)));
   const allActive = visible.filter((t) => ACTIVE_STATUSES.has(t.status) || t.transferStatus === "uploading");
   const allCancellable = visible.filter((t) => ACTIVE_STATUSES.has(t.status));
@@ -698,14 +804,15 @@ function renderQueue() {
           const isOpen = state.expandedBatches.has(b.key);
           const cancellable = b.tasks.filter((t) => ACTIVE_STATUSES.has(t.status));
           const liveItems = b.items
-            .filter((x) => x.task.status === "running" || x.task.status === "preparing")
+            .filter((x) => x.task.status === "running" || x.task.status === "preparing" || x.task.transferStatus === "uploading")
             .slice(0, 4);
           const queuedWait = b.waitingCount + b.preparingCount;
+          const sTitle = b.season === 0 ? `${b.title} · Film / Özel` : `${b.title} · Sezon ${b.season}`;
           return `
             <div class="batch-card" data-batch-key="${esc(b.key)}">
               <div class="batch-head">
                 <div class="batch-title-wrap">
-                  <div class="batch-title">${esc(b.title)} · Sezon ${b.season}</div>
+                  <div class="batch-title">${esc(sTitle)}</div>
                   <div class="batch-stats">
                     <span>Bitti: ${b.completedCount}/${b.totalCount}</span>
                     <span>·</span>
@@ -724,11 +831,13 @@ function renderQueue() {
                   ${liveItems.map(({ task, episode }) => {
                     const epTag = `E${String(episode).padStart(2, "0")}`;
                     const pct = taskPct(task);
-                    const detail = task.status === "preparing"
-                      ? "çözülüyor"
-                      : task.total > 0
-                        ? `%${pct}`
-                        : `${task.completed} ${task.unit || "parça"}`;
+                    const detail = task.transferStatus === "uploading"
+                      ? "yükleniyor"
+                      : task.status === "preparing"
+                        ? "çözülüyor"
+                        : task.total > 0
+                          ? `%${pct}`
+                          : `${task.completed} ${task.unit || "parça"}`;
                     return `<span class="batch-live-item">${epTag} ${esc(detail)}</span>`;
                   }).join("")}
                 </div>
@@ -744,14 +853,14 @@ function renderQueue() {
                     const unit = task.unit || "parça";
                     const canCancel = ACTIVE_STATUSES.has(task.status);
                     const isOk = task.status === "completed";
-                    const file = task.outputName || "";
+                    const fName = task.outputName || "";
                     const lastLog = Array.isArray(task.logs) && task.logs.length > 0 ? task.logs[task.logs.length - 1] : "";
                     return `
                       <div class="batch-ep-row">
                         <div style="min-width:0;">
-                          <div class="batch-ep-title">${b.season}. Sezon ${episode}. Bölüm</div>
+                          <div class="batch-ep-title">${b.season === 0 ? `Özel / Film ${episode}` : `${b.season}. Sezon ${episode}. Bölüm`}</div>
                           <div class="q-meta">
-                            <span class="${task.status === "error" ? "err" : ""}">${esc(statusLabel(task.status))}</span>
+                            <span class="${task.status === "error" ? "err" : ""}">${esc(statusLabel(task.status, task.transferStatus))}</span>
                             ${task.total > 0 ? `<span>·</span><span>${task.completed} / ${task.total} ${esc(unit)}</span>` : task.completed > 0 ? `<span>·</span><span>${task.completed} ${esc(unit)}</span>` : ""}
                             ${lastLog ? `<span>·</span><span>${esc(lastLog)}</span>` : ""}
                           </div>
@@ -764,9 +873,10 @@ function renderQueue() {
                         </div>
                         <div class="q-actions">
                           ${canCancel ? `<button type="button" class="btn btn-danger btn-sm" data-cancel="${esc(task.id)}">İptal</button>` : ""}
-                          ${isOk && file ? `
-                            <button type="button" class="btn btn-solid btn-sm" data-q-play="${esc(file)}">İzle</button>
-                            <a class="btn btn-outline btn-sm" href="/api/download-file?file=${encodeURIComponent(file)}" download="${esc(file)}">İndir</a>
+                          ${isOk && fName ? `
+                            <button type="button" class="btn btn-solid btn-sm" data-q-play="${esc(fName)}">İzle</button>
+                            <a class="btn btn-outline btn-sm" href="/api/download-file?file=${encodeURIComponent(fName)}" download="${esc(fName)}">İndir</a>
+                            ${task.transferUrl ? `<a class="btn btn-outline btn-sm" href="${esc(task.transferUrl)}" target="_blank" rel="noopener noreferrer">Link</a>` : ""}
                           ` : ""}
                         </div>
                       </div>
@@ -778,46 +888,6 @@ function renderQueue() {
           `;
         }).join("")}
       `;
-
-      $$("[data-batch-toggle]", batchArea).forEach((btn) => {
-        btn.onclick = () => {
-          const k = btn.dataset.batchToggle;
-          if (state.expandedBatches.has(k)) state.expandedBatches.delete(k);
-          else state.expandedBatches.add(k);
-          renderQueue();
-        };
-      });
-      $$("[data-batch-cancel]", batchArea).forEach((btn) => {
-        btn.onclick = async () => {
-          const batch = batches.find((x) => x.key === btn.dataset.batchCancel);
-          if (!batch) return;
-          const cancellable = batch.tasks.filter((t) => ACTIVE_STATUSES.has(t.status));
-          if (!cancellable.length) return;
-          const ok = await confirmDialog(
-            `"${batch.title} · Sezon ${batch.season}" grubundaki ${cancellable.length} aktif görev iptal edilsin mi?`,
-            "Grubu İptal Et"
-          );
-          if (!ok) return;
-          btn.disabled = true;
-          await Promise.all(cancellable.map((t) => apiCancelTask(t.id)));
-          toast(`${batch.title} grubunda ${cancellable.length} görev iptal edildi.`);
-          refreshQueue();
-        };
-      });
-      $$("[data-cancel]", batchArea).forEach((b) => {
-        b.onclick = async () => {
-          b.disabled = true;
-          await apiCancelTask(b.dataset.cancel);
-          toast("İptal isteği gönderildi.");
-          refreshQueue();
-        };
-      });
-      $$("[data-q-play]", batchArea).forEach((b) => {
-        b.onclick = () => {
-          const meta = parseSeriesMeta(b.dataset.qPlay);
-          openPlayer(b.dataset.qPlay, meta ? meta.key : null);
-        };
-      });
     }
   }
 
@@ -826,8 +896,7 @@ function renderQueue() {
     if (allActive.length > 0) {
       aEl.innerHTML = `<div class="mono" style="font-size:11px;color:var(--ink-3);padding:16px 0;border-bottom:1px solid var(--line);">Tüm aktif görevler yukarıdaki Toplu Takip kartlarında gösteriliyor.</div>`;
     } else {
-      aEl.innerHTML = `<div class="empty"><p>Şu an sunucuya inen bir dosya yok.</p><button type="button" class="btn btn-solid btn-sm" id="q-go-discover">Ara &amp; İndir</button></div>`;
-      $("#q-go-discover").onclick = () => switchTab("discover");
+      aEl.innerHTML = `<div class="empty"><p>Şu an sunucuya inen bir dosya yok.</p><button type="button" class="btn btn-solid btn-sm" data-go-discover="1">Ara &amp; İndir</button></div>`;
     }
   } else {
     aEl.innerHTML = active.map((t) => {
@@ -840,7 +909,7 @@ function renderQueue() {
           <div class="q-main">
             <div class="q-title">${esc(t.outputName || "Görev")}</div>
             <div class="q-meta">
-              <span>${esc(statusLabel(t.status))}</span>
+              <span>${esc(statusLabel(t.status, t.transferStatus))}</span>
               ${t.total > 0 ? `<span>·</span><span>${t.completed} / ${t.total} ${esc(unit)}</span>` : t.completed > 0 ? `<span>·</span><span>${t.completed} ${esc(unit)}</span>` : ""}
               ${lastLog ? `<span>·</span><span>${esc(lastLog)}</span>` : ""}
             </div>
@@ -855,15 +924,6 @@ function renderQueue() {
         </div>
       `;
     }).join("");
-
-    $$("[data-cancel]", aEl).forEach((b) => {
-      b.onclick = async () => {
-        b.disabled = true;
-        await apiCancelTask(b.dataset.cancel);
-        toast("İptal isteği gönderildi.");
-        refreshQueue();
-      };
-    });
   }
 
   const dEl = $("#q-done-list");
@@ -873,33 +933,26 @@ function renderQueue() {
     dEl.innerHTML = done.map((t) => {
       const lastLog = Array.isArray(t.logs) && t.logs.length > 0 ? t.logs[t.logs.length - 1] : "";
       const isOk = t.status === "completed";
-      const file = t.outputName || "";
+      const fName = t.outputName || "";
       return `
         <div class="q-row">
           <div class="q-main">
-            <div class="q-title">${esc(file || "Görev")}</div>
+            <div class="q-title">${esc(fName || "Görev")}</div>
             <div class="q-meta">
-              <span class="${t.status === "error" ? "err" : ""}">${esc(statusLabel(t.status))}</span>
+              <span class="${t.status === "error" ? "err" : ""}">${esc(statusLabel(t.status, t.transferStatus))}</span>
               ${lastLog ? `<span>·</span><span>${esc(lastLog)}</span>` : ""}
             </div>
           </div>
           <div class="q-actions">
-            ${isOk && file ? `
-              <button type="button" class="btn btn-solid btn-sm" data-q-play="${esc(file)}">İzle</button>
-              <a class="btn btn-outline btn-sm" href="/api/download-file?file=${encodeURIComponent(file)}" download="${esc(file)}">Cihaza İndir</a>
+            ${isOk && fName ? `
+              <button type="button" class="btn btn-solid btn-sm" data-q-play="${esc(fName)}">İzle</button>
+              <a class="btn btn-outline btn-sm" href="/api/download-file?file=${encodeURIComponent(fName)}" download="${esc(fName)}">Cihaza İndir</a>
               ${t.transferUrl ? `<a class="btn btn-outline btn-sm" href="${esc(t.transferUrl)}" target="_blank" rel="noopener noreferrer">Link</a>` : ""}
             ` : ""}
           </div>
         </div>
       `;
     }).join("");
-
-    $$("[data-q-play]", dEl).forEach((b) => {
-      b.onclick = () => {
-        const meta = parseSeriesMeta(b.dataset.qPlay);
-        openPlayer(b.dataset.qPlay, meta ? meta.key : null);
-      };
-    });
   }
 }
 
@@ -911,6 +964,8 @@ function revokePlayerBlobs() {
 }
 
 function closeModal() {
+  state.modalSessionId++;
+  state.openLibraryItemId = null;
   state.playerSessionId++;
   revokePlayerBlobs();
   const video = $("#xdown-video");
@@ -926,6 +981,8 @@ function closeModal() {
 }
 
 function openDrawer(label, bodyHtml, footHtml = "") {
+  state.modalSessionId++;
+  state.openLibraryItemId = null;
   $("#modal-root").innerHTML = `
     <div class="overlay" id="overlay-bg">
       <div class="drawer" role="dialog" aria-modal="true">
@@ -943,6 +1000,7 @@ function openDrawer(label, bodyHtml, footHtml = "") {
     if (e.target.id === "overlay-bg") closeModal();
   };
   $("#drawer-close").onclick = closeModal;
+  return state.modalSessionId;
 }
 
 function confirmDialog(message, confirmLabel = "Sil") {
@@ -1006,7 +1064,12 @@ async function startTransfer(fileName) {
           try { await navigator.clipboard.writeText(st.job.url); } catch (_) {}
           toast(`Link hazır ve kopyalandı: ${st.job.url}`, { ms: 6000 });
         }
-        refreshLibrary();
+        await refreshLibrary();
+        if (state.openLibraryItemId) {
+          const allEntries = buildLibraryEntries();
+          const cur = allEntries.find((e) => e.id === state.openLibraryItemId);
+          if (cur) openLibraryDrawer(cur);
+        }
       } else if (st.job.status === "error") {
         clearInterval(timer);
         state.activeTransferJobs.delete(fileName);
@@ -1129,6 +1192,7 @@ function openLibraryDrawer(item) {
     `,
     `<button type="button" class="btn btn-danger" id="ld-del">${isSeries ? "Tüm Diziyi Sil" : "Sunucudan Sil"}</button><button type="button" class="btn btn-outline" id="ld-close">Kapat</button>`
   );
+  state.openLibraryItemId = item.id;
 
   $("#ld-close").onclick = closeModal;
   $("#ld-play").onclick = () => openPlayer(item.fileName, isSeries ? item.seriesKey : null);
@@ -1227,9 +1291,164 @@ function openLibraryDrawer(item) {
   });
 }
 
+async function launchClientHlsTask({ outputName, segments, suggestion, hasInitSegment = false, referer }) {
+  const relayUrl = normalizeRelayBase(state.settings && state.settings.relayUrl);
+  const relayToken = (state.settings && state.settings.relayToken ? String(state.settings.relayToken) : "").trim();
+  if (!relayUrl) {
+    toast("Önce Ayarlar → Sıfır Kota & Relay bölümüne Cloudflare Worker URL gir.", {
+      error: true,
+      action: "Ayarlara Git",
+      onAction: () => switchTab("settings"),
+      ms: 6000,
+    });
+    return false;
+  }
+  const id = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const ctrl = new AbortController();
+  const task = {
+    id,
+    outputName,
+    completed: 0,
+    total: segments.length,
+    bytes: 0,
+    status: "running",
+    log: "Cloudflare Relay ile cihaza iniyor...",
+  };
+  state.clientTasks.unshift(task);
+  state.clientAborts.set(id, ctrl);
+  renderChrome();
+  if (state.tab === "queue") renderQueue();
+  toast(`Cihaza direkt indirme başladı (0 MB kota): ${outputName}`, {
+    action: "Kuyruğu Gör",
+    onAction: () => switchTab("queue"),
+  });
+
+  startClientHlsDownload({
+    outputName,
+    segments,
+    suggestion,
+    hasInitSegment: Boolean(hasInitSegment),
+    referer,
+    relayUrl,
+    relayToken,
+    signal: ctrl.signal,
+    onProgress: (p) => {
+      if (task.status !== "running") return;
+      task.completed = p.completed;
+      task.total = p.total;
+      task.bytes = p.bytes;
+      if (p.status) task.status = p.status;
+      if (p.log) task.log = p.log;
+      renderChrome();
+      if (state.tab === "queue") renderQueue();
+    },
+  })
+    .then((res) => {
+      state.clientAborts.delete(id);
+      if (task.status !== "running" && task.status !== "completed") return;
+      task.status = "completed";
+      task.log = `Tamamlandı: ${res.finalName} (${fmtBytes(res.bytes)}) · 0 MB kota`;
+      renderChrome();
+      if (state.tab === "queue") renderQueue();
+      toast(`İndirme tamamlandı (0 MB sunucu kotası): ${res.finalName}`, { ms: 5500 });
+    })
+    .catch((err) => {
+      state.clientAborts.delete(id);
+      if (err && err.name === "AbortError") {
+        task.status = "cancelled";
+        task.log = "Kullanıcı tarafından iptal edildi.";
+      } else {
+        task.status = "error";
+        task.log = (err && err.message) || "Direkt indirme hatası.";
+        toast(`Direkt indirme hatası: ${task.log}`, { error: true, ms: 6000 });
+      }
+      renderChrome();
+      if (state.tab === "queue") renderQueue();
+    });
+  return true;
+}
+
+function triggerDirectUrlDownload(url, downloadName, referer = "") {
+  const relayUrl = normalizeRelayBase(state.settings && state.settings.relayUrl);
+  const relayToken = (state.settings && state.settings.relayToken ? String(state.settings.relayToken) : "").trim();
+  if (relayUrl) {
+    const proxied = buildRelayUrl(relayUrl, relayToken, url, referer || "", downloadName);
+    const a = document.createElement("a");
+    a.href = proxied;
+    a.download = downloadName;
+    a.rel = "noopener noreferrer";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast(`0 MB sunucu kotasıyla indirme başlatıldı: ${downloadName}`, { ms: 4500 });
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+    toast("MP4 doğrudan CDN'den açıldı (0 MB sunucu kotası). Dosya adıyla otomatik indirmek için Ayarlar → Relay ekleyebilirsin.", { ms: 6000 });
+  }
+}
+
+function openDirectPlayer({ title, url, downloadUrl, downloadName, referer = "" }) {
+  const sessionId = ++state.playerSessionId;
+  state.modalSessionId++;
+  state.openLibraryItemId = null;
+  revokePlayerBlobs();
+  const defaultSpeed = (state.settings && Number(state.settings.defaultPlaybackSpeed)) || 1;
+  $("#modal-root").innerHTML = `
+    <div class="player-overlay" role="dialog" aria-modal="true">
+      <div class="player-top">
+        <div class="player-title">${esc(title)} <span class="mono" style="font-size:11px;color:#9a9a95;font-weight:400;">· 0 MB Sunucu Kotası</span></div>
+        <button type="button" class="player-btn" id="p-close">Kapat</button>
+      </div>
+      <div class="player-stage">
+        <video id="xdown-video" playsinline preload="metadata" controls referrerpolicy="no-referrer"></video>
+        <div class="player-loading" id="p-loading">Doğrudan kaynaktan yükleniyor (0 MB sunucu kotası)...</div>
+      </div>
+      <div class="player-controls">
+        <div class="player-bar">
+          <div class="player-grp">
+            <button type="button" class="player-btn" id="p-back">-10 sn</button>
+            <button type="button" class="player-btn" id="p-fwd">+10 sn</button>
+            <select id="p-speed" class="player-select" title="Oynatma Hızı">
+              ${[0.5, 0.75, 1, 1.25, 1.5, 2].map((s) => `<option value="${s}" ${s === defaultSpeed ? "selected" : ""}>${s}x</option>`).join("")}
+            </select>
+          </div>
+          <div class="player-grp">
+            <button type="button" class="player-btn" id="p-direct-dl">Cihaza İndir (0 MB)</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.style.overflow = "hidden";
+
+  const video = $("#xdown-video");
+  const loading = $("#p-loading");
+  $("#p-close").onclick = () => closeModal();
+  $("#p-back").onclick = () => { video.currentTime = Math.max(0, (video.currentTime || 0) - 10); };
+  $("#p-fwd").onclick = () => {
+    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+    video.currentTime = Math.min(dur, (video.currentTime || 0) + 10);
+  };
+  $("#p-speed").onchange = (e) => { video.playbackRate = Number(e.target.value) || 1; };
+  $("#p-direct-dl").onclick = () => triggerDirectUrlDownload(downloadUrl || url, downloadName || "video.mp4", referer);
+
+  video.src = url;
+  video.playbackRate = defaultSpeed;
+  video.addEventListener("loadedmetadata", () => {
+    if (sessionId !== state.playerSessionId) return;
+    loading.classList.add("hidden");
+    video.play().catch(() => {});
+  });
+  video.addEventListener("error", () => {
+    if (sessionId !== state.playerSessionId || !video.getAttribute("src")) return;
+    loading.textContent = "Doğrudan oynatılamadı. Cihaza İndir (0 MB) ile açabilirsin.";
+    loading.classList.remove("hidden");
+  });
+}
+
 async function openMovieDrawer(film) {
-  openDrawer(
-    "Film · Sunucuya İndir",
+  const myModal = openDrawer(
+    "Film · İndir",
     `
       <div class="drawer-hero">
         <div class="drawer-poster">${posterImg(film.poster, film.title, film.year || "")}</div>
@@ -1239,19 +1458,20 @@ async function openMovieDrawer(film) {
         </div>
       </div>
       <div class="flow-box">
-        <div class="flow-line"><span class="mono">01</span><span>Önce <strong>sunucu diskine</strong> iner. Kotanı harcamaz.</span></div>
-        <div class="flow-line"><span class="mono">02</span><span>Bitince tarayıcıda izle, <strong>cihazına indir</strong> veya transfer linki al.</span></div>
+        <div class="flow-line"><span class="mono">01</span><span><strong>Cihaza Direkt (0 MB):</strong> Cloudflare Relay üzerinden doğrudan telefonuna/PC'ne iner; Azure 100 GB kotanı harcamaz.</span></div>
+        <div class="flow-line"><span class="mono">02</span><span><strong>Sunucuya İndir:</strong> Arka planda sunucu diskine iner; tarayıcıyı kapatsan da devam eder.</span></div>
       </div>
       <div id="movie-source-area" class="mono" style="font-size:12px;color:var(--ink-2);">Kaynaklar kontrol ediliyor...</div>
     `,
-    `<button type="button" class="btn btn-outline" id="md-cancel">Vazgeç</button><button type="button" class="btn btn-solid" id="md-go" disabled>Sunucuya İndir</button>`
+    `<button type="button" class="btn btn-outline" id="md-direct" disabled>Cihaza Direkt (0 MB)</button><button type="button" class="btn btn-solid" id="md-go" disabled>Sunucuya İndir</button>`
   );
 
-  $("#md-cancel").onclick = closeModal;
   const srcArea = $("#movie-source-area");
   const goBtn = $("#md-go");
+  const directBtn = $("#md-direct");
 
   const playerData = await apiExtractPlayer(film.url);
+  if (myModal !== state.modalSessionId) return;
   if (!playerData || !playerData.success) {
     srcArea.innerHTML = `<span style="color:var(--danger);">${esc((playerData && playerData.error) || "Kaynak bulunamadı.")}</span>`;
     return;
@@ -1291,29 +1511,86 @@ async function openMovieDrawer(film) {
   langSel.onchange = fillPlayers;
   fillPlayers();
   goBtn.disabled = false;
+  directBtn.disabled = false;
+
+  const resolveMovieStream = async () => {
+    statusEl.textContent = "Yayın akışı çözülüyor...";
+    const sData = await apiExtractStream(
+      playerData.postId,
+      playerData.nonce,
+      playerSel.value,
+      film.url,
+      langSel.value,
+      playerData.ajaxUrl || ""
+    );
+    if (myModal !== state.modalSessionId) return null;
+    if (!sData || !sData.success) throw new Error((sData && sData.error) || "Akış alınamadı.");
+
+    statusEl.textContent = "Parçalar ve boyut analiz ediliyor...";
+    const aData = await apiAnalyze(sData.manifestUrl, sData.streamReferer, null, {
+      sp: sData.sp || null,
+      spT: sData.spT || null,
+    });
+    if (myModal !== state.modalSessionId) return null;
+    if (!aData || !aData.success) throw new Error((aData && aData.error) || "Analiz başarısız.");
+    return { sData, aData };
+  };
+
+  directBtn.onclick = async () => {
+    const relayUrl = normalizeRelayBase(state.settings && state.settings.relayUrl);
+    if (!relayUrl) {
+      toast("0 MB film indirmek için Ayarlar → Sıfır Kota & Relay alanına Cloudflare Worker URL gir.", {
+        error: true,
+        action: "Ayarlara Git",
+        onAction: () => { closeModal(); switchTab("settings"); },
+        ms: 6000,
+      });
+      return;
+    }
+    directBtn.disabled = true;
+    goBtn.disabled = true;
+    directBtn.textContent = "Hazırlanıyor...";
+    try {
+      const resolved = await resolveMovieStream();
+      if (!resolved) return;
+      const { sData, aData } = resolved;
+      const audioSegs = Array.isArray(aData.audioSegments) ? aData.audioSegments : [];
+      if (audioSegs.length > 0) {
+        statusEl.innerHTML = `<span style="color:var(--danger);">Bu kaynakta ses ve görüntü ayrı akışlarda (muxing gerekir). Sunucuya İndir seçeneğini kullan.</span>`;
+        directBtn.disabled = false;
+        goBtn.disabled = false;
+        directBtn.textContent = "Cihaza Direkt (0 MB)";
+        return;
+      }
+      const outputName = safeOutputName(film.title);
+      const ok = await launchClientHlsTask({
+        outputName,
+        segments: aData.segments,
+        suggestion: aData.suggestion || { method: "none" },
+        hasInitSegment: Boolean(aData.hasInitSegment),
+        referer: sData.streamReferer,
+      });
+      if (ok) {
+        closeModal();
+        switchTab("queue");
+      }
+    } catch (err) {
+      if (myModal !== state.modalSessionId) return;
+      statusEl.innerHTML = `<span style="color:var(--danger);">${esc(err.message)}</span>`;
+      directBtn.disabled = false;
+      goBtn.disabled = false;
+      directBtn.textContent = "Cihaza Direkt (0 MB)";
+    }
+  };
 
   goBtn.onclick = async () => {
     goBtn.disabled = true;
+    directBtn.disabled = true;
     goBtn.textContent = "Hazırlanıyor...";
-    statusEl.textContent = "Yayın akışı çözülüyor...";
     try {
-      const sData = await apiExtractStream(
-        playerData.postId,
-        playerData.nonce,
-        playerSel.value,
-        film.url,
-        langSel.value,
-        playerData.ajaxUrl || ""
-      );
-      if (!sData || !sData.success) throw new Error((sData && sData.error) || "Akış alınamadı.");
-
-      statusEl.textContent = "Parçalar ve boyut analiz ediliyor...";
-      const aData = await apiAnalyze(sData.manifestUrl, sData.streamReferer, null, {
-        sp: sData.sp || null,
-        spT: sData.spT || null,
-      });
-      if (!aData || !aData.success) throw new Error((aData && aData.error) || "Analiz başarısız.");
-
+      const resolved = await resolveMovieStream();
+      if (!resolved) return;
+      const { sData, aData } = resolved;
       const outputName = safeOutputName(film.title);
       const sug = aData.suggestion || { method: "none" };
       const audioSegs = Array.isArray(aData.audioSegments) ? aData.audioSegments : [];
@@ -1326,16 +1603,19 @@ async function openMovieDrawer(film) {
         iv: sug.iv || "",
         stripBytes: sug.stripBytes || 0,
         mediaSequence: sug.mediaSequence || aData.mediaSequence || 0,
+        hasInitSegment: Boolean(aData.hasInitSegment),
         audioUrls: audioSegs,
         audioMethod: audioSug.method || "none",
         audioKey: audioSug.key || "",
         audioIv: audioSug.iv || "",
         audioStripBytes: audioSug.stripBytes || 0,
         audioMediaSequence: audioSug.mediaSequence || aData.audioMediaSequence || 0,
+        audioHasInitSegment: Boolean(aData.audioHasInitSegment),
         outputName,
         referer: sData.streamReferer,
         subtitles: Array.isArray(sData.subtitles) ? sData.subtitles : [],
       });
+      if (myModal !== state.modalSessionId) return;
       if (!dlRes || !dlRes.success) throw new Error((dlRes && dlRes.error) || "İndirme başlatılamadı.");
 
       closeModal();
@@ -1346,8 +1626,10 @@ async function openMovieDrawer(film) {
       });
       refreshQueue();
     } catch (err) {
+      if (myModal !== state.modalSessionId) return;
       statusEl.innerHTML = `<span style="color:var(--danger);">${esc(err.message)}</span>`;
       goBtn.disabled = false;
+      directBtn.disabled = false;
       goBtn.textContent = "Sunucuya İndir";
     }
   };
@@ -1355,30 +1637,31 @@ async function openMovieDrawer(film) {
 
 async function openSeriesDrawer(series) {
   const isAnime = series.type === "anime";
-  openDrawer(
-    isAnime ? "Anime · Sunucuya İndir" : "Dizi · Sunucuya İndir",
+  const myModal = openDrawer(
+    isAnime ? "Anime · Gömülü Türkçe Altyazı" : "Dizi · İndir",
     `
       <div class="drawer-hero">
         <div class="drawer-poster">${posterImg(series.poster, series.title, series.year || "")}</div>
         <div>
           <h2 class="drawer-title">${esc(series.title)}</h2>
-          <div class="drawer-meta">${esc(series.year || "")}${series.rating ? ` · ★ ${esc(series.rating)}` : ""}</div>
+          <div class="drawer-meta">${esc(series.year || "")}${series.rating ? ` · ★ ${esc(series.rating)}` : ""}${isAnime ? " · AnimePlease" : ""}</div>
         </div>
       </div>
       <div class="flow-box">
-        <div class="flow-line"><span class="mono">01</span><span>Bölümler arka planda <strong>sunucu diskine</strong> iner. Tarayıcıyı kapatsan da devam eder.</span></div>
-        <div class="flow-line"><span class="mono">02</span><span>Bitince Kütüphane'den izle, <strong>cihazına indir</strong> veya link oluştur.</span></div>
+        <div class="flow-line"><span class="mono">01</span><span><strong>İzle / İndir (0 MB):</strong> ${isAnime ? "Gömülü Türkçe altyazılı MP4 doğrudan CDN'den gelir; Azure kotanı harcamaz." : "Cloudflare Relay ayarlıysa 0 MB sunucu kotasıyla doğrudan cihazına iner."}</span></div>
+        <div class="flow-line"><span class="mono">02</span><span><strong>Sunucuya İndir:</strong> Seçilen bölümler arka planda sunucu diskine iner.</span></div>
       </div>
       <div id="series-area" class="mono" style="font-size:12px;color:var(--ink-2);">Sezonlar yükleniyor...</div>
     `,
-    `<button type="button" class="btn btn-outline" id="sd-sel" disabled>Seçilenleri İndir</button><button type="button" class="btn btn-solid" id="sd-all" disabled>Tüm Sezonu İndir</button>`
+    `<button type="button" class="btn btn-outline" id="sd-direct" disabled>Cihaza Direkt (0 MB)</button><button type="button" class="btn btn-solid" id="sd-all" disabled>Sunucuya İndir</button>`
   );
 
   const area = $("#series-area");
-  const btnSel = $("#sd-sel");
+  const btnDirect = $("#sd-direct");
   const btnAll = $("#sd-all");
 
   const detail = await apiGetSeriesDetail(series.url);
+  if (myModal !== state.modalSessionId) return;
   if (!detail || !detail.success || !Array.isArray(detail.seasons) || detail.seasons.length === 0) {
     area.innerHTML = `<span style="color:var(--danger);">${esc((detail && detail.error) || "Sezon bulunamadı.")}</span>`;
     return;
@@ -1387,38 +1670,56 @@ async function openSeriesDrawer(series) {
   let activeSeasonIdx = 0;
   let seasonGen = 0;
 
+  const formatEpFileName = (ep) => {
+    if (ep.season === 0 && ep.episode === 1 && String(ep.url || "").includes("episode_type=movie")) {
+      return safeOutputName(series.title);
+    }
+    return safeOutputName(`${series.title} - S${String(ep.season).padStart(2, "0")}E${String(ep.episode).padStart(2, "0")}`);
+  };
+
   const renderSeason = async () => {
     const myGen = ++seasonGen;
     let streams = [];
-    btnSel.disabled = true;
+    btnDirect.disabled = true;
     btnAll.disabled = true;
     const seasonObj = detail.seasons[activeSeasonIdx];
     const eps = seasonObj.episodes || [];
+    const seasonLabel = (s) => (s.season === 0 ? "Film / Özel" : `Sezon ${s.season}`);
+
     area.innerHTML = `
-      <div style="font-family:var(--font-ui);display:flex;flex-direction:column;gap:16px;">
+      <div style="font-family:var(--font-ui);display:flex;flex-direction:column;gap:14px;">
         <div class="tabs-inline" style="border-bottom:1px solid var(--line);padding-bottom:10px;">
-          ${detail.seasons.map((s, i) => `<button type="button" class="tab-text ${i === activeSeasonIdx ? "active" : ""}" data-sidx="${i}">Sezon ${s.season}</button>`).join("")}
+          ${detail.seasons.map((s, i) => `<button type="button" class="tab-text ${i === activeSeasonIdx ? "active" : ""}" data-sidx="${i}">${esc(seasonLabel(s))}</button>`).join("")}
         </div>
         <div id="sd-opts" class="drawer-grid-2" style="gap:12px;">
-          <div class="field"><label for="sd-lang">Yayın</label><select id="sd-lang"><option value="">Yükleniyor...</option></select></div>
+          <div class="field"><label for="sd-lang">${isAnime ? "Fansub / Yayın" : "Yayın"}</label><select id="sd-lang"><option value="">Yükleniyor...</option></select></div>
           <div class="field"><label for="sd-qual">Kalite</label><select id="sd-qual"><option value="">Yükleniyor...</option></select></div>
         </div>
+        <div id="sd-badge"></div>
+        <div id="sd-direct-links"></div>
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <span class="mono" style="font-size:11px;color:var(--ink-2);">${eps.length} bölüm</span>
           <button type="button" class="btn-ghost mono" style="font-size:11px;" id="sd-toggle-all">Tümünü Seç / Bırak</button>
         </div>
         <div class="ep-list">
-          ${eps.map((ep) => `
-            <label class="ep-row" style="cursor:pointer;">
-              <div class="ep-left">
-                <input type="checkbox" class="sd-cb" data-url="${esc(ep.url)}" checked />
-                <div style="min-width:0;">
-                  <div class="ep-name">${ep.season}. Sezon ${ep.episode}. Bölüm</div>
-                  ${ep.name ? `<div class="ep-sub">${esc(ep.name)}</div>` : ""}
+          ${eps.map((ep, idx) => {
+            const epTitle = ep.season === 0 ? (ep.name || "Film / Özel") : `${ep.season}. Sezon ${ep.episode}. Bölüm`;
+            return `
+              <div class="ep-row">
+                <label class="ep-left" style="cursor:pointer;">
+                  <input type="checkbox" class="sd-cb" data-url="${esc(ep.url)}" checked />
+                  <div style="min-width:0;">
+                    <div class="ep-name">${esc(epTitle)}</div>
+                    ${ep.season !== 0 && ep.name ? `<div class="ep-sub">${esc(ep.name)}</div>` : ""}
+                  </div>
+                </label>
+                <div class="ep-quick-actions">
+                  <button type="button" class="ep-sub-btn" data-ep-watch="${idx}">İzle (0 MB)</button>
+                  <button type="button" class="ep-sub-btn" data-ep-direct="${idx}">İndir (0 MB)</button>
                 </div>
               </div>
-            </label>
-          `).join("")}
+            `;
+          }).join("")}
         </div>
       </div>
     `;
@@ -1438,30 +1739,169 @@ async function openSeriesDrawer(series) {
 
     const langSel = $("#sd-lang");
     const qualSel = $("#sd-qual");
+    const badgeEl = $("#sd-badge");
+    const directLinksEl = $("#sd-direct-links");
+
+    const pickStreamAndQuality = (streamList, preferredLang, preferredQual) => {
+      if (!Array.isArray(streamList) || !streamList.length) return null;
+      let st = streamList[0];
+      if (preferredLang) {
+        const wl = preferredLang.toLowerCase();
+        const base = wl.split("·")[0].trim();
+        st = streamList.find((x) => x.name.toLowerCase() === wl)
+          || streamList.find((x) => x.name.toLowerCase().includes(wl))
+          || (base ? streamList.find((x) => x.name.toLowerCase().includes(base)) : null)
+          || streamList[0];
+      }
+      const qs = (st && st.qualities) || [];
+      let q = qs[0] || null;
+      if (preferredQual && qs.length) {
+        q = qs.find((x) => x.resolution === preferredQual) || qs[0];
+      }
+      return q ? { stream: st, quality: q } : null;
+    };
+
+    const updateBadge = () => {
+      const picked = pickStreamAndQuality(streams, langSel.value, qualSel.value);
+      if (!picked) {
+        badgeEl.innerHTML = "";
+        return;
+      }
+      const { stream, quality } = picked;
+      const isMp4 = Boolean(quality.directMp4) || String(quality.m3u8Url || "").split("?")[0].toLowerCase().endsWith(".mp4");
+      if (stream.hardsub && isMp4) {
+        badgeEl.innerHTML = `<div class="badge-mono">Gömülü Türkçe Altyazı · Direkt MP4 · 0 MB Sunucu Kotası Destekli</div>`;
+      } else if (isMp4) {
+        badgeEl.innerHTML = `<div class="badge-mono">Direkt MP4 · 0 MB Sunucu Kotası Destekli</div>`;
+      } else if (stream.subtitles && stream.subtitles.length > 0) {
+        badgeEl.innerHTML = `<div class="badge-mono">Harici Altyazı (HLS) · Gömülü fansub bulunmayan içerik</div>`;
+      } else {
+        badgeEl.innerHTML = "";
+      }
+    };
 
     const populateQuals = () => {
       const st = streams.find((s) => s.name === langSel.value) || streams[0];
       const qs = (st && st.qualities) || [];
       qualSel.innerHTML = qs.length
-        ? qs.map((q) => `<option value="${esc(q.resolution)}">${esc(q.resolution)}</option>`).join("")
+        ? qs.map((q) => `<option value="${esc(q.resolution)}">${esc(q.resolution)}${q.directMp4 ? " (MP4)" : ""}</option>`).join("")
         : `<option value="">En iyi</option>`;
+      updateBadge();
     };
+
+    const resolveEpisodeChoice = async (ep) => {
+      const info = await apiExtractSeriesVideo(ep.url);
+      if (!info || !info.success || !Array.isArray(info.streams) || !info.streams.length) {
+        throw new Error((info && info.error) || "Bölüm akışı bulunamadı.");
+      }
+      const picked = pickStreamAndQuality(info.streams, langSel.value, qualSel.value);
+      if (!picked) throw new Error("Uygun kalite bulunamadı.");
+      const isMp4 = Boolean(picked.quality.directMp4) || String(picked.quality.m3u8Url || "").split("?")[0].toLowerCase().endsWith(".mp4");
+      return { ...picked, isMp4 };
+    };
+
+    $$("[data-ep-watch]", area).forEach((btn) => {
+      btn.onclick = async () => {
+        const ep = eps[Number(btn.dataset.epWatch)];
+        if (!ep) return;
+        const old = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "...";
+        try {
+          const picked = await resolveEpisodeChoice(ep);
+          if (myModal !== state.modalSessionId) return;
+          if (!picked.isMp4) {
+            toast("Bu kaynak HLS akışıdır; doğrudan izlemek yerine 'İndir (0 MB)' veya 'Sunucuya İndir' kullan.", { error: true, ms: 5000 });
+            return;
+          }
+          const dlName = formatEpFileName(ep);
+          const epTitle = ep.season === 0 ? series.title : `${series.title} · S${String(ep.season).padStart(2, "0")}E${String(ep.episode).padStart(2, "0")}`;
+          openDirectPlayer({
+            title: epTitle,
+            url: picked.quality.m3u8Url,
+            downloadUrl: picked.quality.m3u8Url,
+            downloadName: dlName,
+            referer: picked.quality.referer || "",
+          });
+        } catch (err) {
+          toast(err.message || "Bölüm açılamadı.", { error: true });
+        } finally {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = old;
+          }
+        }
+      };
+    });
+
+    $$("[data-ep-direct]", area).forEach((btn) => {
+      btn.onclick = async () => {
+        const ep = eps[Number(btn.dataset.epDirect)];
+        if (!ep) return;
+        const old = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "...";
+        try {
+          const picked = await resolveEpisodeChoice(ep);
+          if (myModal !== state.modalSessionId) return;
+          const dlName = formatEpFileName(ep);
+          if (picked.isMp4) {
+            triggerDirectUrlDownload(picked.quality.m3u8Url, dlName, picked.quality.referer || "");
+          } else {
+            const relayUrl = normalizeRelayBase(state.settings && state.settings.relayUrl);
+            if (!relayUrl) {
+              toast("HLS bölümü 0 MB indirmek için Ayarlar → Sıfır Kota & Relay ekle.", {
+                error: true,
+                action: "Ayarlara Git",
+                onAction: () => { closeModal(); switchTab("settings"); },
+                ms: 6000,
+              });
+              return;
+            }
+            const aData = await apiAnalyze(picked.quality.m3u8Url, picked.quality.referer, picked.quality.resolution, {
+              audioUrl: picked.quality.audioUrl || picked.stream.audioUrl || null,
+            });
+            if (myModal !== state.modalSessionId) return;
+            if (!aData || !aData.success) throw new Error((aData && aData.error) || "Analiz hatası.");
+            if (Array.isArray(aData.audioSegments) && aData.audioSegments.length > 0) {
+              toast("Bu bölümde ses/görüntü ayrı akışlarda (muxing gerekir). Sunucuya İndir kullan.", { error: true, ms: 5500 });
+              return;
+            }
+            await launchClientHlsTask({
+              outputName: dlName,
+              segments: aData.segments,
+              suggestion: aData.suggestion || { method: "none" },
+              hasInitSegment: Boolean(aData.hasInitSegment),
+              referer: picked.quality.referer,
+            });
+          }
+        } catch (err) {
+          toast(err.message || "İndirme başlatılamadı.", { error: true });
+        } finally {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = old;
+          }
+        }
+      };
+    });
 
     if (eps.length > 0) {
       try {
         const info = await apiExtractSeriesVideo(eps[0].url);
-        if (myGen !== seasonGen) return;
+        if (myModal !== state.modalSessionId || myGen !== seasonGen) return;
         if (info && info.success && Array.isArray(info.streams) && info.streams.length > 0) {
           streams = info.streams;
           langSel.innerHTML = streams.map((s) => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
           langSel.onchange = populateQuals;
+          qualSel.onchange = updateBadge;
           populateQuals();
         } else {
           langSel.innerHTML = `<option value="">Varsayılan</option>`;
           qualSel.innerHTML = `<option value="">En iyi</option>`;
         }
       } catch (_) {
-        if (myGen !== seasonGen) return;
+        if (myModal !== state.modalSessionId || myGen !== seasonGen) return;
         langSel.innerHTML = `<option value="">Varsayılan</option>`;
         qualSel.innerHTML = `<option value="">En iyi</option>`;
       }
@@ -1470,22 +1910,154 @@ async function openSeriesDrawer(series) {
       qualSel.innerHTML = `<option value="">—</option>`;
     }
 
-    if (eps.length === 1) {
-      btnSel.classList.add("hidden");
-      btnAll.textContent = "Sunucuya İndir";
-    } else {
-      btnSel.classList.remove("hidden");
-      btnAll.textContent = "Tüm Sezonu İndir";
-    }
-    btnSel.disabled = eps.length === 0;
+    btnDirect.disabled = eps.length === 0;
     btnAll.disabled = eps.length === 0;
 
-    const submitBatch = async (chosen) => {
+    const getChosenEpisodes = () => {
+      const urls = new Set($$(".sd-cb:checked", area).map((c) => c.dataset.url));
+      return eps.filter((ep) => urls.has(ep.url));
+    };
+
+    btnDirect.onclick = async () => {
+      const chosen = getChosenEpisodes();
       if (!chosen.length) {
         toast("Önce en az bir bölüm seç.", { error: true });
         return;
       }
-      btnSel.disabled = true;
+      btnDirect.disabled = true;
+      btnAll.disabled = true;
+      btnDirect.textContent = "Hazırlanıyor...";
+      directLinksEl.innerHTML = `<div class="mono" style="font-size:11px;color:var(--ink-2);">Seçili ${chosen.length} bölüm için 0 MB direkt bağlantılar hazırlanıyor...</div>`;
+      try {
+        const ready = [];
+        for (const ep of chosen) {
+          if (myModal !== state.modalSessionId) return;
+          const picked = await resolveEpisodeChoice(ep);
+          ready.push({ ep, picked, dlName: formatEpFileName(ep) });
+        }
+        if (myModal !== state.modalSessionId) return;
+
+        const mp4Items = ready.filter((x) => x.picked.isMp4);
+        const hlsItems = ready.filter((x) => !x.picked.isMp4);
+        const relayUrl = normalizeRelayBase(state.settings && state.settings.relayUrl);
+        const relayToken = (state.settings && state.settings.relayToken ? String(state.settings.relayToken) : "").trim();
+
+        let queued = 0;
+        let skippedMux = 0;
+        let failedHls = 0;
+        if (hlsItems.length > 0) {
+          if (!relayUrl) {
+            toast("HLS bölümler için Ayarlar → Sıfır Kota & Relay bölümüne Cloudflare Worker URL gir.", {
+              error: true,
+              action: "Ayarlara Git",
+              onAction: () => { closeModal(); switchTab("settings"); },
+              ms: 6000,
+            });
+            if (mp4Items.length === 0) {
+              directLinksEl.innerHTML = `<div class="mono" style="font-size:11px;color:var(--danger);">HLS bölümler için Ayarlar → Sıfır Kota &amp; Relay bölümüne Cloudflare Worker URL gir.</div>`;
+              return;
+            }
+          } else {
+            for (const item of hlsItems) {
+              const aData = await apiAnalyze(item.picked.quality.m3u8Url, item.picked.quality.referer, item.picked.quality.resolution, {
+                audioUrl: item.picked.quality.audioUrl || item.picked.stream.audioUrl || null,
+              });
+              if (myModal !== state.modalSessionId) return;
+              if (!aData || !aData.success) {
+                failedHls++;
+                continue;
+              }
+              if (Array.isArray(aData.audioSegments) && aData.audioSegments.length > 0) {
+                skippedMux++;
+                continue;
+              }
+              await launchClientHlsTask({
+                outputName: item.dlName,
+                segments: aData.segments,
+                suggestion: aData.suggestion || { method: "none" },
+                hasInitSegment: Boolean(aData.hasInitSegment),
+                referer: item.picked.quality.referer,
+              });
+              queued++;
+            }
+            if (skippedMux > 0) {
+              toast(`${skippedMux} bölümde ses/görüntü ayrı akışta olduğu için Sunucuya İndir önerilir.`, { ms: 5500 });
+            }
+          }
+        }
+
+        if (mp4Items.length === 0) {
+          if (queued > 0) {
+            closeModal();
+            switchTab("queue");
+            return;
+          }
+          const reasons = [];
+          if (skippedMux > 0) reasons.push(`${skippedMux} bölümde ses/görüntü ayrı akışta (muxing gerekir)`);
+          if (failedHls > 0) reasons.push(`${failedHls} bölüm analiz edilemedi`);
+          const msg = reasons.length
+            ? `Cihaza direkt indirilemedi: ${reasons.join(", ")}. Sunucuya İndir seçeneğini kullan.`
+            : "Direkt indirilebilir bölüm bulunamadı. Sunucuya İndir seçeneğini kullan.";
+          directLinksEl.innerHTML = `<div class="mono" style="font-size:11px;color:var(--danger);">${esc(msg)}</div>`;
+          return;
+        }
+
+        if (mp4Items.length === 1 && hlsItems.length === 0) {
+          triggerDirectUrlDownload(mp4Items[0].picked.quality.m3u8Url, mp4Items[0].dlName, mp4Items[0].picked.quality.referer || "");
+        }
+
+        directLinksEl.innerHTML = `
+          <div class="direct-links-panel">
+            <div class="mono" style="font-size:11px;color:var(--ink-2);">Hazır 0 MB Direkt Bağlantılar (${mp4Items.length} MP4${queued > 0 ? ` · ${queued} HLS kuyruğa eklendi` : ""})</div>
+            ${mp4Items.map((it, idx) => {
+              const href = relayUrl
+                ? buildRelayUrl(relayUrl, relayToken, it.picked.quality.m3u8Url, it.picked.quality.referer || "", it.dlName)
+                : it.picked.quality.m3u8Url;
+              const lbl = it.ep.season === 0 ? "Film / Özel" : `S${String(it.ep.season).padStart(2, "0")}E${String(it.ep.episode).padStart(2, "0")}`;
+              return `
+                <div class="direct-links-row">
+                  <span class="mono" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(lbl)} · ${esc(it.picked.quality.resolution)}</span>
+                  <div class="ep-quick-actions">
+                    <button type="button" class="ep-sub-btn" data-dl-watch="${idx}">İzle</button>
+                    <a class="ep-sub-btn" href="${esc(href)}" ${relayUrl ? `download="${esc(it.dlName)}"` : `target="_blank" rel="noopener noreferrer"`}>İndir</a>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `;
+        $$("[data-dl-watch]", directLinksEl).forEach((wb) => {
+          wb.onclick = () => {
+            const it = mp4Items[Number(wb.dataset.dlWatch)];
+            if (!it) return;
+            openDirectPlayer({
+              title: it.ep.season === 0 ? series.title : `${series.title} · S${String(it.ep.season).padStart(2, "0")}E${String(it.ep.episode).padStart(2, "0")}`,
+              url: it.picked.quality.m3u8Url,
+              downloadUrl: it.picked.quality.m3u8Url,
+              downloadName: it.dlName,
+              referer: it.picked.quality.referer || "",
+            });
+          };
+        });
+      } catch (err) {
+        if (myModal !== state.modalSessionId) return;
+        directLinksEl.innerHTML = `<span style="color:var(--danger);">${esc(err.message || "Bağlantı hatası.")}</span>`;
+      } finally {
+        if (btnDirect.isConnected) {
+          btnDirect.disabled = false;
+          btnAll.disabled = false;
+          btnDirect.textContent = "Cihaza Direkt (0 MB)";
+        }
+      }
+    };
+
+    btnAll.onclick = async () => {
+      const chosen = getChosenEpisodes();
+      if (!chosen.length) {
+        toast("Önce en az bir bölüm seç.", { error: true });
+        return;
+      }
+      btnDirect.disabled = true;
       btnAll.disabled = true;
       try {
         const res = await apiQueueEpisodes({
@@ -1499,6 +2071,7 @@ async function openSeriesDrawer(series) {
           lang: langSel.value || undefined,
           quality: qualSel.value || undefined,
         });
+        if (myModal !== state.modalSessionId) return;
         if (!res || !res.success) throw new Error((res && res.error) || "Kuyruğa eklenemedi.");
         closeModal();
         toast(`${res.count || chosen.length} bölüm sunucu kuyruğuna eklendi.`, {
@@ -1508,16 +2081,10 @@ async function openSeriesDrawer(series) {
         switchTab("queue");
       } catch (err) {
         toast(err.message, { error: true });
-        btnSel.disabled = false;
+        btnDirect.disabled = false;
         btnAll.disabled = false;
       }
     };
-
-    btnSel.onclick = () => {
-      const urls = new Set($$(".sd-cb:checked", area).map((c) => c.dataset.url));
-      submitBatch(eps.filter((ep) => urls.has(ep.url)));
-    };
-    btnAll.onclick = () => submitBatch(eps);
   };
 
   renderSeason();
@@ -1771,6 +2338,14 @@ async function runSearch() {
     if (res && res.aborted) return;
     if (!res || !res.success) throw new Error((res && res.error) || "Arama başarısız.");
     state.discoverResults = Array.isArray(res.films) ? res.films : [];
+    if (
+      state.discoverType !== "all" &&
+      state.discoverResults.length > 0 &&
+      !state.discoverResults.some((x) => (x.type || "movie") === state.discoverType)
+    ) {
+      state.discoverType = "all";
+      $$("#discover-types .tab-text").forEach((x) => x.classList.toggle("active", x.dataset.type === "all"));
+    }
     renderDiscover();
   } catch (err) {
     if (seq !== state.searchSeq) return;
@@ -1791,6 +2366,7 @@ async function refreshHealth() {
     state.health = data;
     const line = $("#set-health-line");
     if (line) line.textContent = `${data.runtime} v${data.version} · ${data.rssMb} MB RAM · Aktif: ${data.activeTasks} görev`;
+    updateEgressUi(data);
     renderChrome();
   }
 }
@@ -1819,25 +2395,51 @@ async function refreshLibrary() {
 async function refreshQueue() {
   clearTimeout(state.queuePollTimer);
   state.queuePollTimer = null;
+  const mySeq = ++state.queuePollSeq;
   try {
     const data = await apiGetTasks();
-    if (!data || !data.success || !Array.isArray(data.tasks)) return;
+    if (mySeq !== state.queuePollSeq) return;
+    if (!data || !data.success || !Array.isArray(data.tasks)) {
+      throw new Error((data && data.error) || "Görev listesi alınamadı.");
+    }
     state.tasks = data.tasks;
 
     const completedCount = state.tasks.filter((t) => t.status === "completed").length;
     if (state.lastCompletedCount >= 0 && completedCount > state.lastCompletedCount) {
+      const diff = completedCount - state.lastCompletedCount;
       refreshLibrary();
+      if (
+        state.settings &&
+        state.settings.showNotifications &&
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted"
+      ) {
+        try {
+          new Notification("xdown · İndirme Tamamlandı", {
+            body: `${diff} yeni indirme tamamlandı.`,
+          });
+        } catch (_) {}
+      }
     }
     state.lastCompletedCount = completedCount;
 
     const hasActive = state.tasks.some((t) => ACTIVE_STATUSES.has(t.status) || t.transferStatus === "uploading");
     if (hasActive) {
       state.queuePollTimer = setTimeout(refreshQueue, 1500);
+    } else if (state.tab === "queue") {
+      state.queuePollTimer = setTimeout(refreshQueue, 4000);
     }
 
     renderChrome();
     if (state.tab === "queue") renderQueue();
-  } catch (_) {}
+  } catch (err) {
+    if (mySeq !== state.queuePollSeq) return;
+    console.error("[xdown] refreshQueue:", err);
+    const hasActive = state.tasks.some((t) => ACTIVE_STATUSES.has(t.status) || t.transferStatus === "uploading");
+    if (hasActive || state.tab === "queue") {
+      state.queuePollTimer = setTimeout(refreshQueue, 3000);
+    }
+  }
 }
 
 async function refreshSettings() {
@@ -1853,6 +2455,9 @@ async function refreshSettings() {
       $("#set-speed").value = String(s.defaultPlaybackSpeed || 1);
       $("#set-auto-link").checked = !!s.autoUploadTransfer;
       $("#set-notify").checked = !!s.showNotifications;
+      $("#set-egress-limit").value = String(s.egressLimitGb || 100);
+      $("#set-relay-url").value = s.relayUrl || "";
+      $("#set-relay-token").value = s.relayToken || "";
     }
   } catch (_) {}
 }
@@ -1889,7 +2494,7 @@ function init() {
   $$(".view-btn").forEach((b) => {
     b.addEventListener("click", () => {
       state.libView = b.dataset.view;
-      localStorage.setItem("xdown_lib_view", state.libView);
+      lsSet("xdown_lib_view", state.libView);
       $$(".view-btn").forEach((x) => x.classList.toggle("active", x.dataset.view === state.libView));
       renderLibrary();
     });
@@ -1919,6 +2524,131 @@ function init() {
     }
     state.searchDebounce = setTimeout(runSearch, 600);
   });
+
+  // Queue event delegation (survives periodic 1.5s re-renders without losing clicks)
+  const qClientArea = $("#q-client-area");
+  if (qClientArea) {
+    qClientArea.addEventListener("click", (e) => {
+      const cancelBtn = e.target.closest("[data-client-cancel]");
+      if (cancelBtn) {
+        const id = cancelBtn.dataset.clientCancel;
+        const ctrl = state.clientAborts.get(id);
+        if (ctrl) {
+          ctrl.abort();
+          state.clientAborts.delete(id);
+        }
+        const task = state.clientTasks.find((t) => t.id === id);
+        if (task && task.status === "running") {
+          task.status = "cancelled";
+          task.log = "Kullanıcı tarafından iptal edildi.";
+        }
+        renderChrome();
+        renderQueue();
+        return;
+      }
+      const clearBtn = e.target.closest("[data-client-clear]");
+      if (clearBtn) {
+        state.clientTasks = state.clientTasks.filter((t) => t.status === "running");
+        renderChrome();
+        renderQueue();
+      }
+    });
+  }
+
+  const cancelSingleServerTask = async (btn, taskId) => {
+    if (!taskId) return;
+    btn.disabled = true;
+    try {
+      const res = await apiCancelTask(taskId);
+      if (res && res.success) {
+        toast("Görev iptal edildi.");
+      } else {
+        toast((res && res.error) || "İptal edilemedi.", { error: true });
+      }
+    } catch (err) {
+      toast(`İptal hatası: ${err.message}`, { error: true });
+    } finally {
+      if (btn.isConnected) btn.disabled = false;
+      await refreshQueue();
+      refreshLibrary();
+    }
+  };
+
+  const qBatchArea = $("#q-batch-area");
+  if (qBatchArea) {
+    qBatchArea.addEventListener("click", async (e) => {
+      const toggleBtn = e.target.closest("[data-batch-toggle]");
+      if (toggleBtn) {
+        const key = toggleBtn.dataset.batchToggle;
+        if (state.expandedBatches.has(key)) state.expandedBatches.delete(key);
+        else state.expandedBatches.add(key);
+        renderQueue();
+        return;
+      }
+      const batchCancelBtn = e.target.closest("[data-batch-cancel]");
+      if (batchCancelBtn) {
+        const key = batchCancelBtn.dataset.batchCancel;
+        const visible = state.tasks.filter(
+          (t) => !(FINISHED_STATUSES.has(t.status) && t.transferStatus !== "uploading" && state.hiddenFinishedTaskIds.has(t.id))
+        );
+        const { batches } = buildQueueBatches(visible);
+        const batch = batches.find((b) => b.key === key);
+        const cancellable = batch ? batch.tasks.filter((t) => ACTIVE_STATUSES.has(t.status)) : [];
+        if (!cancellable.length) return;
+        const ok = await confirmDialog(
+          `${batch.title} grubundaki ${cancellable.length} aktif bölüm iptal edilsin mi?`,
+          "Grubu İptal Et"
+        );
+        if (!ok) return;
+        batchCancelBtn.disabled = true;
+        try {
+          await Promise.all(cancellable.map((t) => apiCancelTask(t.id)));
+          toast(`${cancellable.length} bölüm iptal edildi.`);
+        } catch (err) {
+          toast(`İptal hatası: ${err.message}`, { error: true });
+        } finally {
+          if (batchCancelBtn.isConnected) batchCancelBtn.disabled = false;
+          await refreshQueue();
+          refreshLibrary();
+        }
+        return;
+      }
+      const cancelBtn = e.target.closest("[data-cancel]");
+      if (cancelBtn) {
+        await cancelSingleServerTask(cancelBtn, cancelBtn.dataset.cancel);
+        return;
+      }
+      const playBtn = e.target.closest("[data-q-play]");
+      if (playBtn) {
+        openPlayer(playBtn.dataset.qPlay);
+      }
+    });
+  }
+
+  const qActiveList = $("#q-active-list");
+  if (qActiveList) {
+    qActiveList.addEventListener("click", async (e) => {
+      const cancelBtn = e.target.closest("[data-cancel]");
+      if (cancelBtn) {
+        await cancelSingleServerTask(cancelBtn, cancelBtn.dataset.cancel);
+        return;
+      }
+      const goBtn = e.target.closest("[data-go-discover]");
+      if (goBtn) {
+        switchTab("discover");
+      }
+    });
+  }
+
+  const qDoneList = $("#q-done-list");
+  if (qDoneList) {
+    qDoneList.addEventListener("click", (e) => {
+      const playBtn = e.target.closest("[data-q-play]");
+      if (playBtn) {
+        openPlayer(playBtn.dataset.qPlay);
+      }
+    });
+  }
 
   $("#btn-refresh-queue").addEventListener("click", () => {
     refreshQueue();
@@ -1955,6 +2685,97 @@ function init() {
     renderQueue();
   });
 
+  const btnResetEgress = $("#btn-reset-egress");
+  if (btnResetEgress) {
+    btnResetEgress.addEventListener("click", async () => {
+      const ok = await confirmDialog(
+        "Bu ayki sunucu çıkış (egress) sayacı sıfırlansın mı? Bu işlem yalnızca xdown içindeki sayacı sıfırlar.",
+        "Sayacı Sıfırla"
+      );
+      if (!ok) return;
+      btnResetEgress.disabled = true;
+      try {
+        const res = await apiResetEgress();
+        if (!res || !res.success) throw new Error((res && res.error) || "Sayaç sıfırlanamadı.");
+        const patch = {
+          egressMonth: res.egressMonth,
+          egressBytes: res.egressBytes,
+          egressFormatted: res.egressFormatted,
+          egressLimitGb: res.egressLimitGb,
+          egressLimitBytes: res.egressLimitBytes,
+          egressPercent: res.egressPercent,
+        };
+        if (state.storage) Object.assign(state.storage, patch);
+        if (state.health) Object.assign(state.health, patch);
+        updateEgressUi(res);
+        renderChrome();
+        toast("Aylık çıkış sayacı sıfırlandı.");
+      } catch (err) {
+        toast(err.message || "Sayaç sıfırlanamadı.", { error: true });
+      } finally {
+        btnResetEgress.disabled = false;
+      }
+    });
+  }
+
+  const btnTestRelay = $("#btn-test-relay");
+  if (btnTestRelay) {
+    btnTestRelay.addEventListener("click", async () => {
+      const url = $("#set-relay-url").value.trim();
+      const token = $("#set-relay-token").value.trim();
+      const old = btnTestRelay.textContent;
+      btnTestRelay.disabled = true;
+      btnTestRelay.textContent = "Test ediliyor...";
+      try {
+        const res = await testRelayConnection(url, token);
+        if (res && res.ok) {
+          toast(`Relay çalışıyor!${res.authRequired ? " (RELAY_SECRET doğrulandı)" : ""}`);
+        } else {
+          toast(`Relay hatası: ${(res && res.error) || "Bilinmeyen hata"}`, { error: true, ms: 6000 });
+        }
+      } catch (err) {
+        toast(`Relay hatası: ${err.message}`, { error: true, ms: 6000 });
+      } finally {
+        btnTestRelay.disabled = false;
+        btnTestRelay.textContent = old;
+      }
+    });
+  }
+
+  const btnCopyWorker = $("#btn-copy-worker");
+  if (btnCopyWorker) {
+    btnCopyWorker.addEventListener("click", async () => {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(CLOUDFLARE_WORKER_SOURCE);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = CLOUDFLARE_WORKER_SOURCE;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.left = "-9999px";
+          document.body.appendChild(ta);
+          ta.select();
+          const copied = document.execCommand("copy");
+          ta.remove();
+          if (!copied) throw new Error("Kopyalama engellendi.");
+        }
+        toast("Cloudflare Worker kodu panoya kopyalandı.");
+      } catch (_) {
+        toast("Otomatik kopyalanamadı. deploy/cf-worker-relay.js dosyasını açıp kopyalayabilirsin.", { error: true, ms: 6000 });
+      }
+    });
+  }
+
+  const notifyChk = $("#set-notify");
+  if (notifyChk) {
+    notifyChk.addEventListener("change", () => {
+      if (notifyChk.checked && typeof Notification !== "undefined" && Notification.permission === "default") {
+        Notification.requestPermission().catch(() => {});
+      }
+    });
+  }
+
   $("#btn-save-settings").addEventListener("click", async () => {
     const btn = $("#btn-save-settings");
     btn.disabled = true;
@@ -1968,11 +2789,16 @@ function init() {
         defaultPlaybackSpeed: Number($("#set-speed").value),
         autoUploadTransfer: $("#set-auto-link").checked,
         showNotifications: $("#set-notify").checked,
+        egressLimitGb: Number($("#set-egress-limit").value) || 100,
+        relayUrl: $("#set-relay-url").value.trim(),
+        relayToken: $("#set-relay-token").value.trim(),
       });
       if (res && res.success) {
         state.settings = res.settings;
         toast("Ayarlar kaydedildi.");
         refreshLibrary();
+        refreshHealth();
+        refreshStorage();
       } else {
         toast((res && res.error) || "Kaydedilemedi.", { error: true });
       }

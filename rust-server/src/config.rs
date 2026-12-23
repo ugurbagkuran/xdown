@@ -20,6 +20,12 @@ pub struct AppSettings {
     pub auto_upload_transfer: bool,
     #[serde(default = "default_transfer_provider")]
     pub transfer_provider: String,
+    #[serde(default)]
+    pub relay_url: String,
+    #[serde(default)]
+    pub relay_token: String,
+    #[serde(default = "default_egress_limit_gb")]
+    pub egress_limit_gb: u64,
 }
 
 fn default_max_concurrency() -> usize {
@@ -40,6 +46,9 @@ fn default_playback_speed() -> f64 {
 fn default_transfer_provider() -> String {
     "gofile".to_string()
 }
+fn default_egress_limit_gb() -> u64 {
+    100
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -52,6 +61,9 @@ impl Default for AppSettings {
             default_playback_speed: 1.0,
             auto_upload_transfer: false,
             transfer_provider: default_transfer_provider(),
+            relay_url: String::new(),
+            relay_token: String::new(),
+            egress_limit_gb: default_egress_limit_gb(),
         }
     }
 }
@@ -106,6 +118,15 @@ pub fn load_settings(static_dir: &Path) -> AppSettings {
                     settings.transfer_provider = tp.to_string();
                 }
             }
+            if let Some(ru) = parsed.get("relayUrl").and_then(|v| v.as_str()) {
+                settings.relay_url = ru.trim().trim_end_matches('/').to_string();
+            }
+            if let Some(rt) = parsed.get("relayToken").and_then(|v| v.as_str()) {
+                settings.relay_token = rt.trim().to_string();
+            }
+            if let Some(el) = parsed.get("egressLimitGb").and_then(|v| v.as_u64()) {
+                settings.egress_limit_gb = el.clamp(1, 100_000);
+            }
         }
     }
 
@@ -132,6 +153,23 @@ pub fn load_settings(static_dir: &Path) -> AppSettings {
         let lower = tp.trim().to_lowercase();
         if lower == "gofile" || lower == "buzzheavier" {
             settings.transfer_provider = lower;
+        }
+    }
+    if let Ok(ru) = std::env::var("RELAY_URL") {
+        let trimmed = ru.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            settings.relay_url = trimmed.to_string();
+        }
+    }
+    if let Ok(rt) = std::env::var("RELAY_TOKEN") {
+        let trimmed = rt.trim();
+        if !trimmed.is_empty() {
+            settings.relay_token = trimmed.to_string();
+        }
+    }
+    if let Ok(el) = std::env::var("EGRESS_LIMIT_GB") {
+        if let Ok(v) = el.trim().parse::<u64>() {
+            settings.egress_limit_gb = v.clamp(1, 100_000);
         }
     }
 

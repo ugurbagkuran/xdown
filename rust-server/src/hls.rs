@@ -43,6 +43,7 @@ pub struct AnalyzeResult {
     pub is_playlist: bool,
     pub total_segments: usize,
     pub segments: Vec<String>,
+    pub has_init_segment: bool,
     pub media_sequence: u64,
     pub size: usize,
     pub estimated_size: EstimatedSize,
@@ -51,6 +52,8 @@ pub struct AnalyzeResult {
     pub suggestion: DecryptionSuggestion,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_segments: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_has_init_segment: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_suggestion: Option<DecryptionSuggestion>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +137,7 @@ async fn analyze_media_playlist(
         }
     }
 
+    let init_segment_present = init_segment.is_some();
     if let Some(init_url) = init_segment {
         segments.insert(0, init_url);
     }
@@ -144,6 +148,7 @@ async fn analyze_media_playlist(
             is_playlist: true,
             total_segments: 0,
             segments: Vec::new(),
+            has_init_segment: false,
             media_sequence,
             size: 0,
             estimated_size: EstimatedSize {
@@ -164,6 +169,7 @@ async fn analyze_media_playlist(
                 details: "Bilinmeyen format".to_string(),
             },
             audio_segments: None,
+            audio_has_init_segment: None,
             audio_suggestion: None,
             audio_media_sequence: None,
             audio_tracks: None,
@@ -176,27 +182,37 @@ async fn analyze_media_playlist(
     let raw_bytes_base64 = BASE64.encode(&first_seg_buf[..first_seg_buf.len().min(512)]);
 
     let suggestion = if let Some((key_url, iv_hex)) = key_info {
-        let mut extra_storage: Option<String> = None;
-        let extra: Vec<(&str, &str)> = if let (Some(s), Some(t)) = (sp, sp_t) {
-            extra_storage = Some(compute_x_sp(s, t));
-            vec![("X-Sp", extra_storage.as_deref().unwrap())]
-        } else {
-            Vec::new()
+        let extra_storage = match (sp, sp_t) {
+            (Some(s), Some(t)) => Some(compute_x_sp(s, t)),
+            _ => None,
         };
+        let extra: Vec<(&str, &str)> = extra_storage
+            .as_deref()
+            .map(|v| vec![("X-Sp", v)])
+            .unwrap_or_default();
         let key_buf = fetch_bytes(client, &key_url, referer, origin, &extra, 12)
             .await
             .map_err(|e| format!("AES-128 anahtarı alınamadı: {}", e))?;
         let key_hex = hex::encode(&key_buf);
+        // When EXT-X-MAP init segment is prepended at index 0, verify AES-128 against index 1 (first media segment)
+        let (verify_buf, verify_idx) = if init_segment_present && segments.len() > 1 {
+            let m_buf = fetch_bytes(client, &segments[1], referer, origin, &[], 15)
+                .await
+                .unwrap_or_else(|_| first_seg_buf.clone());
+            (m_buf, 0usize)
+        } else {
+            (first_seg_buf.clone(), 0usize)
+        };
         let verified = apply_decryption(
-            &first_seg_buf,
+            &verify_buf,
             "aes-128",
             &key_hex,
             &iv_hex,
             0,
             media_sequence,
-            0,
+            verify_idx,
         )
-        .map(|dec| detect_ts_offset(&dec) >= 0)
+        .map(|dec| is_fmp4_or_mp4(&dec) || detect_ts_offset(&dec) >= 0)
         .unwrap_or(false);
 
         DecryptionSuggestion {
@@ -281,6 +297,7 @@ async fn analyze_media_playlist(
         is_playlist: true,
         total_segments: segments.len(),
         segments,
+        has_init_segment: init_segment_present,
         media_sequence,
         size: first_seg_buf.len(),
         estimated_size,
@@ -288,6 +305,7 @@ async fn analyze_media_playlist(
         raw_bytes_base64,
         suggestion,
         audio_segments: None,
+        audio_has_init_segment: None,
         audio_suggestion: None,
         audio_media_sequence: None,
         audio_tracks: None,
@@ -386,6 +404,7 @@ pub async fn analyze_url(
             is_playlist: false,
             total_segments: 1,
             segments: vec![url.to_string()],
+            has_init_segment: false,
             media_sequence: 0,
             size: buf.len(),
             estimated_size: EstimatedSize {
@@ -398,6 +417,7 @@ pub async fn analyze_url(
             raw_bytes_base64: BASE64.encode(&buf[..buf.len().min(512)]),
             suggestion,
             audio_segments: None,
+            audio_has_init_segment: None,
             audio_suggestion: None,
             audio_media_sequence: None,
             audio_tracks: None,
@@ -467,7 +487,12 @@ pub async fn analyze_url(
                 if let Some(cur) = next_url {
                     let rank = (h, w, bw);
                     if let Some(q) = quality {
-                        if h > 0 && format!("{}p", h) == q {
+                        let matches_q = (h > 0 && format!("{}p", h) == q)
+                            || (w == 1920 && q == "1080p")
+                            || (w == 1280 && q == "720p")
+                            || (w == 854 && q == "480p")
+                            || (w == 640 && q == "360p");
+                        if matches_q {
                             matched_url = Some(cur.clone());
                             matched_aud_group = aud_grp.clone();
                         }
@@ -573,6 +598,7 @@ pub async fn analyze_url(
                         .bytes
                         .saturating_add(aud_res.estimated_size.bytes);
                     vid_res.audio_segments = Some(aud_res.segments);
+                    vid_res.audio_has_init_segment = Some(aud_res.has_init_segment);
                     vid_res.audio_suggestion = Some(aud_res.suggestion);
                     vid_res.audio_media_sequence = Some(aud_res.media_sequence);
                     vid_res.audio_tracks = Some(audio_tracks.into_iter().map(|(_, m)| m).collect());
@@ -613,6 +639,7 @@ pub async fn analyze_url(
                 .bytes
                 .saturating_add(aud_res.estimated_size.bytes);
             vid_res.audio_segments = Some(aud_res.segments);
+            vid_res.audio_has_init_segment = Some(aud_res.has_init_segment);
             vid_res.audio_suggestion = Some(aud_res.suggestion);
             vid_res.audio_media_sequence = Some(aud_res.media_sequence);
         }

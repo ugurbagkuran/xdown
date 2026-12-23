@@ -1,5 +1,6 @@
 mod config;
 mod decrypter;
+mod egress;
 mod ffmpeg;
 mod hls;
 mod http_client;
@@ -21,11 +22,16 @@ use config::{
     load_settings, load_transfers, read_process_rss_mb, save_settings, save_transfers,
     AppSettings, ServerConfig,
 };
+use egress::EgressTracker;
 use ffmpeg::{convert_ts_to_playable_mp4, ensure_cache_dir, generate_video_thumbnail};
+use futures_util::StreamExt;
 use hls::analyze_url;
 use http_client::{build_http_client, origin_from_url};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
 use reqwest::Client;
-use scrapers::animeizle::{extract_anime_video, get_anime_detail, is_animeizle_url, search_anime};
+use scrapers::animeplease::{
+    extract_anime_video, get_anime_detail, is_animeplease_url, search_anime,
+};
 use scrapers::dizibal::{extract_series_video, get_series_detail, search_series};
 use scrapers::fullhdfilmizle::{
     extract_movie_player, extract_stream_from_iframe, fetch_player_iframe_url, search_movies,
@@ -43,6 +49,12 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 use transfer::TransferManager;
 
+const PATH_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 #[derive(Clone)]
 struct AppState {
     config: Arc<ServerConfig>,
@@ -50,6 +62,7 @@ struct AppState {
     client: Client,
     task_mgr: TaskManager,
     transfer_mgr: TransferManager,
+    egress: EgressTracker,
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -68,6 +81,20 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.1} {}", val, UNITS[idx])
     }
+}
+
+fn egress_json_fields(egress: &EgressTracker, limit_gb: u64) -> (String, u64, String, u64, u64, f64) {
+    let (month, bytes) = egress.snapshot();
+    let limit_bytes = limit_gb.max(1).saturating_mul(1_073_741_824);
+    let pct = ((bytes as f64 / limit_bytes as f64) * 1000.0).round() / 10.0;
+    (
+        month,
+        bytes,
+        format_bytes(bytes),
+        limit_gb.max(1),
+        limit_bytes,
+        pct.clamp(0.0, 999.9),
+    )
 }
 
 fn resolve_safe_file(base_dir: &str, file_param: &str) -> Option<(String, PathBuf)> {
@@ -153,11 +180,7 @@ fn find_subtitles_for_stem(all_files: &[String], stem: &str) -> Vec<Value> {
         } else {
             2
         };
-        let encoded = percent_encoding::utf8_percent_encode(
-            name,
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
+        let encoded = percent_encoding::utf8_percent_encode(name, PATH_ENCODE_SET).to_string();
         found.push((
             priority,
             lang.clone(),
@@ -235,9 +258,26 @@ async fn no_cache_api_middleware(req: Request, next: Next) -> Response {
 }
 
 async fn static_cache_and_guard_middleware(req: Request, next: Next) -> Response {
-    let p = req.uri().path().to_lowercase();
+    let raw_decoded = percent_encoding::percent_decode_str(req.uri().path())
+        .decode_utf8_lossy()
+        .to_lowercase();
+    let mut p = String::with_capacity(raw_decoded.len());
+    let mut prev_slash = false;
+    for ch in raw_decoded.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                p.push('/');
+            }
+            prev_slash = true;
+        } else {
+            p.push(ch);
+            prev_slash = false;
+        }
+    }
     let blocked = p == "/settings.json"
+        || p.ends_with("/settings.json")
         || p.starts_with("/.git")
+        || p.contains("/.git/")
         || p.starts_with("/rust-server")
         || p.ends_with(".env")
         || p.ends_with(".log")
@@ -267,6 +307,8 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let active_tasks = state.task_mgr.active_tasks_count().await;
     let total_tasks = state.task_mgr.tasks.read().await.len();
     let settings = state.settings.read().await.clone();
+    let (egress_month, egress_bytes, egress_fmt, egress_limit_gb, egress_limit_bytes, egress_pct) =
+        egress_json_fields(&state.egress, settings.egress_limit_gb);
     Json(json!({
         "success": true,
         "runtime": "rust",
@@ -277,6 +319,12 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "maxConcurrentTasks": settings.max_concurrent_tasks,
         "maxConcurrency": settings.max_concurrency,
         "downloadsDir": settings.downloads_dir,
+        "egressMonth": egress_month,
+        "egressBytes": egress_bytes,
+        "egressFormatted": egress_fmt,
+        "egressLimitGb": egress_limit_gb,
+        "egressLimitBytes": egress_limit_bytes,
+        "egressPercent": egress_pct,
     }))
 }
 
@@ -321,6 +369,7 @@ async fn save_settings_handler(
                 );
             }
             s.downloads_dir = trimmed.to_string();
+            state.egress.set_downloads_dir(trimmed.to_string());
         }
     }
 
@@ -347,8 +396,25 @@ async fn save_settings_handler(
             s.transfer_provider = v.to_string();
         }
     }
+    if let Some(v) = body.get("relayUrl").and_then(|v| v.as_str()) {
+        s.relay_url = v.trim().trim_end_matches('/').to_string();
+    }
+    if let Some(v) = body.get("relayToken").and_then(|v| v.as_str()) {
+        s.relay_token = v.trim().to_string();
+    }
+    if let Some(v) = body.get("egressLimitGb").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))) {
+        s.egress_limit_gb = v.clamp(1, 100_000);
+    }
 
-    let _ = save_settings(&state.config.static_dir, &s);
+    if let Err(e) = save_settings(&state.config.static_dir, &s) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "success": false,
+                "error": format!("Ayarlar diske yazılamadı: {}", e)
+            })),
+        );
+    }
     (StatusCode::OK, Json(json!({ "success": true, "settings": s.clone() })))
 }
 
@@ -669,6 +735,8 @@ struct DownloadBody {
     #[serde(default)]
     media_sequence: Option<u64>,
     #[serde(default)]
+    has_init_segment: bool,
+    #[serde(default)]
     audio_urls: Option<Vec<String>>,
     #[serde(default)]
     audio_method: Option<String>,
@@ -680,6 +748,8 @@ struct DownloadBody {
     audio_strip_bytes: Option<usize>,
     #[serde(default)]
     audio_media_sequence: Option<u64>,
+    #[serde(default)]
+    audio_has_init_segment: bool,
     #[serde(default)]
     concurrency: Option<usize>,
     #[serde(default)]
@@ -715,12 +785,14 @@ async fn download_handler(
         iv: body.iv.unwrap_or_default(),
         strip_bytes: body.strip_bytes.unwrap_or(0),
         media_sequence: body.media_sequence.unwrap_or(0),
+        has_init_segment: body.has_init_segment,
         audio_urls: body.audio_urls.unwrap_or_default(),
         audio_method: body.audio_method.unwrap_or_else(|| "none".to_string()),
         audio_key: body.audio_key.unwrap_or_default(),
         audio_iv: body.audio_iv.unwrap_or_default(),
         audio_strip_bytes: body.audio_strip_bytes.unwrap_or(0),
         audio_media_sequence: body.audio_media_sequence.unwrap_or(0),
+        audio_has_init_segment: body.audio_has_init_segment,
         concurrency: body.concurrency,
         referer: body.referer.unwrap_or_default(),
         subtitles: body.subtitles.unwrap_or_default(),
@@ -820,7 +892,7 @@ async fn series_detail_handler(
             Json(json!({ "success": false, "error": "Dizi URL'si gerekli." })),
         );
     };
-    let res = if is_animeizle_url(&url) {
+    let res = if is_animeplease_url(&url) {
         get_anime_detail(&state.client, &url).await
     } else {
         get_series_detail(&state.client, &url).await
@@ -844,7 +916,7 @@ async fn extract_series_video_handler(
             Json(json!({ "success": false, "error": "Bölüm URL'si gerekli." })),
         );
     };
-    let res = if is_animeizle_url(&url) {
+    let res = if is_animeplease_url(&url) {
         extract_anime_video(&state.client, &url).await
     } else {
         extract_series_video(&state.client, &url).await
@@ -896,11 +968,7 @@ async fn downloads_list_handler(State(state): State<AppState>) -> impl IntoRespo
             .or_else(|_| meta.created())
             .map(Into::into)
             .unwrap_or_else(|_| chrono::Utc::now());
-        let encoded = percent_encoding::utf8_percent_encode(
-            &name,
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
+        let encoded = percent_encoding::utf8_percent_encode(&name, PATH_ENCODE_SET).to_string();
         let transfer_info = transfers.get(&name).map(|t| {
             json!({
                 "provider": t.provider,
@@ -935,7 +1003,12 @@ struct FileQuery {
     file: Option<String>,
 }
 
-async fn serve_file_with_range(req: Request, file_path: PathBuf, attachment_name: Option<String>) -> Response {
+async fn serve_file_with_range(
+    req: Request,
+    file_path: PathBuf,
+    attachment_name: Option<String>,
+    egress: &EgressTracker,
+) -> Response {
     let mut resp = match ServeFile::new(file_path).oneshot(req).await {
         Ok(r) => r.into_response(),
         Err(e) => {
@@ -951,14 +1024,21 @@ async fn serve_file_with_range(req: Request, file_path: PathBuf, attachment_name
             .chars()
             .map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' })
             .collect();
-        let encoded = percent_encoding::utf8_percent_encode(
-            &name,
-            percent_encoding::NON_ALPHANUMERIC,
-        );
+        let encoded = percent_encoding::utf8_percent_encode(&name, PATH_ENCODE_SET);
         let disp = format!("attachment; filename=\"{}\"; filename*=UTF-8''{}", safe_ascii, encoded);
         if let Ok(hv) = HeaderValue::from_str(&disp) {
             resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
         }
+    }
+    if resp.status() == StatusCode::OK || resp.status() == StatusCode::PARTIAL_CONTENT {
+        let egress_c = egress.clone();
+        let (parts, body) = resp.into_parts();
+        let counted_stream = body.into_data_stream().inspect(move |res| {
+            if let Ok(bytes) = res {
+                egress_c.add_bytes(bytes.len() as u64);
+            }
+        });
+        return Response::from_parts(parts, Body::from_stream(counted_stream));
     }
     resp
 }
@@ -978,7 +1058,7 @@ async fn download_file_handler(
     if !file_path.exists() || !file_path.is_file() {
         return (StatusCode::NOT_FOUND, "Dosya bulunamadı.").into_response();
     }
-    serve_file_with_range(req, file_path, Some(file_name)).await
+    serve_file_with_range(req, file_path, Some(file_name), &state.egress).await
 }
 
 async fn dynamic_downloads_handler(
@@ -993,7 +1073,7 @@ async fn dynamic_downloads_handler(
     if !file_path.exists() || !file_path.is_file() {
         return (StatusCode::NOT_FOUND, "Dosya bulunamadı.").into_response();
     }
-    serve_file_with_range(req, file_path, None).await
+    serve_file_with_range(req, file_path, None, &state.egress).await
 }
 
 async fn dynamic_playable_cache_handler(
@@ -1009,7 +1089,7 @@ async fn dynamic_playable_cache_handler(
     if !file_path.exists() || !file_path.is_file() {
         return (StatusCode::NOT_FOUND, "Dosya bulunamadı.").into_response();
     }
-    serve_file_with_range(req, file_path, None).await
+    serve_file_with_range(req, file_path, None, &state.egress).await
 }
 
 async fn video_subtitles_handler(
@@ -1106,7 +1186,7 @@ async fn download_subtitle_handler(
         .chars()
         .map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' })
         .collect();
-    let encoded = percent_encoding::utf8_percent_encode(&out_name, percent_encoding::NON_ALPHANUMERIC);
+    let encoded = percent_encoding::utf8_percent_encode(&out_name, PATH_ENCODE_SET);
     let disp = format!("attachment; filename=\"{}\"; filename*=UTF-8''{}", safe_ascii, encoded);
 
     let mut resp = Response::new(Body::from(body));
@@ -1228,7 +1308,7 @@ async fn video_thumbnail_handler(
         }
     }
 
-    let mut resp = serve_file_with_range(req, thumb_path, None).await;
+    let mut resp = serve_file_with_range(req, thumb_path, None, &state.egress).await;
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=86400"),
@@ -1257,11 +1337,7 @@ async fn prepare_video_handler(
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     if ext == "mp4" {
-        let encoded = percent_encoding::utf8_percent_encode(
-            &file_name,
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
+        let encoded = percent_encoding::utf8_percent_encode(&file_name, PATH_ENCODE_SET).to_string();
         return (
             StatusCode::OK,
             Json(json!({
@@ -1288,11 +1364,7 @@ async fn prepare_video_handler(
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "success": false, "error": e })));
         }
     }
-    let encoded = percent_encoding::utf8_percent_encode(
-        &playable_name,
-        percent_encoding::NON_ALPHANUMERIC,
-    )
-    .to_string();
+    let encoded = percent_encoding::utf8_percent_encode(&playable_name, PATH_ENCODE_SET).to_string();
     (
         StatusCode::OK,
         Json(json!({
@@ -1426,7 +1498,10 @@ fn disk_space_info(_dir: &str) -> (u64, u64) {
 }
 
 async fn storage_info_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let downloads_dir = state.settings.read().await.downloads_dir.clone();
+    let (downloads_dir, limit_gb) = {
+        let s = state.settings.read().await;
+        (s.downloads_dir.clone(), s.egress_limit_gb)
+    };
     let _ = std::fs::create_dir_all(&downloads_dir);
 
     let mut lib_bytes: u64 = 0;
@@ -1440,6 +1515,8 @@ async fn storage_info_handler(State(state): State<AppState>) -> impl IntoRespons
         }
     }
     let (free_bytes, total_bytes) = disk_space_info(&downloads_dir);
+    let (egress_month, egress_bytes, egress_fmt, egress_limit_gb, egress_limit_bytes, egress_pct) =
+        egress_json_fields(&state.egress, limit_gb);
 
     Json(json!({
         "success": true,
@@ -1450,6 +1527,28 @@ async fn storage_info_handler(State(state): State<AppState>) -> impl IntoRespons
         "freeFormatted": format_bytes(free_bytes),
         "totalDiskBytes": total_bytes,
         "totalDiskFormatted": format_bytes(total_bytes),
+        "egressMonth": egress_month,
+        "egressBytes": egress_bytes,
+        "egressFormatted": egress_fmt,
+        "egressLimitGb": egress_limit_gb,
+        "egressLimitBytes": egress_limit_bytes,
+        "egressPercent": egress_pct,
+    }))
+}
+
+async fn reset_egress_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let limit_gb = state.settings.read().await.egress_limit_gb;
+    let _ = state.egress.reset();
+    let (egress_month, egress_bytes, egress_fmt, egress_limit_gb, egress_limit_bytes, egress_pct) =
+        egress_json_fields(&state.egress, limit_gb);
+    Json(json!({
+        "success": true,
+        "egressMonth": egress_month,
+        "egressBytes": egress_bytes,
+        "egressFormatted": egress_fmt,
+        "egressLimitGb": egress_limit_gb,
+        "egressLimitBytes": egress_limit_bytes,
+        "egressPercent": egress_pct,
     }))
 }
 
@@ -1478,7 +1577,13 @@ async fn upload_transfer_handler(
 
     match state
         .transfer_mgr
-        .start_upload(state.client.clone(), downloads_dir, file_name, provider)
+        .start_upload(
+            state.client.clone(),
+            downloads_dir,
+            file_name,
+            provider,
+            Some(state.egress.clone()),
+        )
         .await
     {
         Ok(job) => (StatusCode::OK, Json(json!({ "success": true, "job": job }))),
@@ -1508,9 +1613,15 @@ async fn main() {
     let config = Arc::new(ServerConfig::from_env());
     let loaded_settings = load_settings(&config.static_dir);
     let max_global_conns = loaded_settings.max_global_connections;
+    let egress = EgressTracker::new(loaded_settings.downloads_dir.clone());
     let settings = Arc::new(RwLock::new(loaded_settings));
     let client = build_http_client();
-    let task_mgr = TaskManager::new(client.clone(), settings.clone(), max_global_conns);
+    let task_mgr = TaskManager::new(
+        client.clone(),
+        settings.clone(),
+        max_global_conns,
+        egress.clone(),
+    );
     let transfer_mgr = TransferManager::new();
 
     let state = AppState {
@@ -1519,6 +1630,7 @@ async fn main() {
         client,
         task_mgr,
         transfer_mgr,
+        egress,
     };
 
     let api_router = Router::new()
@@ -1547,6 +1659,7 @@ async fn main() {
         .route("/delete-series", post(delete_series_handler))
         .route("/open-folder", post(open_folder_handler))
         .route("/storage-info", get(storage_info_handler))
+        .route("/egress-reset", post(reset_egress_handler))
         .route("/upload-transfer", post(upload_transfer_handler))
         .route("/transfers", get(list_transfers_handler))
         .route("/transfer-status/:jobId", get(transfer_status_handler))

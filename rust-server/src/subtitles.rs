@@ -169,6 +169,42 @@ pub fn shift_vtt(content: &str, offset_secs: f64) -> String {
     out_lines.join("\n")
 }
 
+pub fn ensure_vtt(content: &str) -> String {
+    let trimmed = content.trim_start_matches('\u{FEFF}').trim_start();
+    if trimmed.starts_with("WEBVTT") {
+        return trimmed.to_string();
+    }
+    let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len() + 16);
+    out.push_str("WEBVTT\n\n");
+    for line in normalized.lines() {
+        if line.contains("-->") {
+            let mut parts = line.splitn(2, "-->");
+            if let (Some(s_raw), Some(e_rest)) = (parts.next(), parts.next()) {
+                let mut tokens = e_rest.split_whitespace();
+                let e_raw = tokens.next().unwrap_or("");
+                let rest: Vec<&str> = tokens.collect();
+                if let (Some(sm), Some(em)) = (parse_ts_ms(s_raw), parse_ts_ms(e_raw)) {
+                    if rest.is_empty() {
+                        out.push_str(&format!("{} --> {}\n", fmt_ts(sm, '.'), fmt_ts(em, '.')));
+                    } else {
+                        out.push_str(&format!(
+                            "{} --> {} {}\n",
+                            fmt_ts(sm, '.'),
+                            fmt_ts(em, '.'),
+                            rest.join(" ")
+                        ));
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {

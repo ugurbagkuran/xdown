@@ -11,7 +11,7 @@ pub fn ensure_cache_dir(downloads_dir: &str, name: &str) -> std::path::PathBuf {
     dir
 }
 
-fn is_fmp4_segment_dir(temp_dir: &Path, prefix: &str, count: usize) -> bool {
+pub fn is_fmp4_segment_dir(temp_dir: &Path, prefix: &str, count: usize) -> bool {
     for i in 0..count.min(3) {
         let p = temp_dir.join(format!("{}_{}.ts", prefix, i));
         if let Ok(mut f) = std::fs::File::open(&p) {
