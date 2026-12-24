@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=6.0" />
+  <link rel="stylesheet" href="style.css?v=6.7" />
 </head>
 <body>
   <header class="topbar">
@@ -73,13 +73,14 @@
     <section id="view-discover" class="hidden">
       <div class="discover-head">
         <h1 class="page-h1">Ara &amp; İndir</h1>
-        <p class="page-lead">Animeler gömülü Türkçe altyazılı direkt MP4 gelir; sunucu kotanı harcamadan doğrudan izleyip indirebilirsin. Film ve dizilerde ise istersen sunucu diskine, istersen Cloudflare Relay ile 0 MB kota kullanarak cihazına indirebilirsin.</p>
+        <p class="page-lead">Film, dizi ve animeyi tek yerden ara — sunucuya veya 0 MB kotayla doğrudan cihazına indir.</p>
 
         <form class="big-search-form" id="discover-form">
           <input type="text" id="discover-input" class="big-search-input" placeholder="Film, dizi veya anime adı..." autocomplete="off" spellcheck="false" />
+          <button type="button" class="search-clear-btn hidden" id="discover-clear" aria-label="Aramayı temizle">×</button>
           <button type="submit" class="big-search-btn" id="discover-submit">Ara</button>
         </form>
-        <div class="discover-note" id="discover-note">Hedef: /opt/xdown/downloads · Tarayıcıyı kapatsan da sunucuda devam eder</div>
+        <div class="discover-note" id="discover-note">Hedef: /opt/xdown/downloads</div>
       </div>
 
       <div class="utility-bar">
@@ -264,25 +265,39 @@
               <span>Sunucuya indirme tamamlandığında bildirim alırsın.</span>
             </div>
           </label>
-          <div>
-            <button type="button" class="btn btn-solid" id="btn-save-settings">Kaydet</button>
-          </div>
         </div>
+      </div>
+
+      <div class="settings-save-bar">
+        <span class="mono" style="font-size:11px;color:var(--ink-2);">Değişiklikler sunucuya kaydedilir</span>
+        <button type="button" class="btn btn-solid" id="btn-save-settings">Ayarları Kaydet</button>
       </div>
     </section>
   </main>
 
   <nav class="bottom-nav" aria-label="Alt Menü">
-    <button type="button" class="bnav-link active" data-tab="library">Kütüphane</button>
-    <button type="button" class="bnav-link" data-tab="discover">Ara</button>
-    <button type="button" class="bnav-link" data-tab="queue">Kuyruk <span id="bnav-q-count" class="mono"></span></button>
-    <button type="button" class="bnav-link" data-tab="settings">Ayarlar</button>
+    <button type="button" class="bnav-link active" data-tab="library">
+      <svg class="bnav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="7" height="7"/><rect x="14" y="4" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+      <span>Kütüphane</span>
+    </button>
+    <button type="button" class="bnav-link" data-tab="discover">
+      <svg class="bnav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <span>Ara</span>
+    </button>
+    <button type="button" class="bnav-link" data-tab="queue">
+      <svg class="bnav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 20h16"/></svg>
+      <span>Kuyruk <span id="bnav-q-count" class="mono"></span></span>
+    </button>
+    <button type="button" class="bnav-link" data-tab="settings">
+      <svg class="bnav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>Ayarlar</span>
+    </button>
   </nav>
 
   <div id="modal-root"></div>
   <div id="confirm-root"></div>
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script src="app.js?v=6.0" type="module"></script>
+  <script src="app.js?v=6.7" type="module"></script>
 </body>
 </html>

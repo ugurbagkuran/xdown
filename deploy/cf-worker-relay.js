@@ -15,6 +15,7 @@ function corsHeaders(extra = {}) {
     "Access-Control-Allow-Headers": "Range, X-Relay-Token, Content-Type",
     "Access-Control-Expose-Headers":
       "Content-Length, Content-Range, Accept-Ranges, Content-Type, Content-Disposition",
+    "Access-Control-Max-Age": "86400",
     ...extra,
   };
 }

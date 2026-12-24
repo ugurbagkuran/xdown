@@ -27,10 +27,12 @@ import {
 import {
   CLOUDFLARE_WORKER_SOURCE,
   buildRelayUrl,
+  deleteSavedClientJob,
+  listSavedClientJobs,
   normalizeRelayBase,
   startClientHlsDownload,
   testRelayConnection,
-} from "./js/services/directDownload.js?v=6.0";
+} from "./js/services/directDownload.js?v=6.7";
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -731,7 +733,7 @@ function renderClientQueue() {
     area.innerHTML = "";
     return;
   }
-  const hasDone = state.clientTasks.some((t) => t.status !== "running");
+  const hasDone = state.clientTasks.some((t) => t.status === "completed" || t.status === "cancelled");
   area.innerHTML = `
     <div class="section-label">
       <span>Cihaza Direkt İndirmeler · 0 MB Kota (${state.clientTasks.length})</span>
@@ -741,22 +743,28 @@ function renderClientQueue() {
       const pct = ct.status === "completed" ? 100 : (ct.total > 0 ? Math.min(100, Math.round((ct.completed / ct.total) * 100)) : 0);
       const stLabel = ct.status === "running"
         ? "Cihaza iniyor (0 MB sunucu)"
-        : ct.status === "completed"
-          ? "Cihaza indirildi"
-          : ct.status === "cancelled"
-            ? "İptal edildi"
-            : "Hata";
+        : ct.status === "paused"
+          ? "Duraklatıldı (kaydedildi)"
+          : ct.status === "completed"
+            ? "Cihaza indirildi"
+            : ct.status === "cancelled"
+              ? "İptal edildi"
+              : "Hata";
+      const canResume = (ct.status === "paused" || ct.status === "error") && ct.jobData;
+      const dotCls = ct.status === "running" ? "running" : ct.status === "paused" ? "paused" : ct.status === "error" ? "error" : "completed";
       return `
         <div class="q-row">
           <div class="q-main">
             <div class="q-title">${esc(ct.outputName)}</div>
             <div class="q-meta">
-              <span class="${ct.status === "error" ? "err" : ""}">${esc(stLabel)}</span>
+              <span class="${ct.status === "error" ? "err" : ""}"><span class="status-dot ${dotCls}"></span>${esc(stLabel)}</span>
               ${ct.total > 0 ? `<span>·</span><span>${ct.completed} / ${ct.total} parça</span>` : ""}
               ${ct.bytes > 0 ? `<span>·</span><span>${fmtBytes(ct.bytes)}</span>` : ""}
+              ${ct.status === "running" && ct.speedBps > 0 ? `<span>·</span><span>${fmtBytes(ct.speedBps)}/sn</span>` : ""}
+              ${ct.status === "running" && ct.mode ? `<span>·</span><span>${esc(ct.mode)}</span>` : ""}
               ${ct.log ? `<span>·</span><span>${esc(ct.log)}</span>` : ""}
             </div>
-            ${ct.status === "running" ? `
+            ${(ct.status === "running" || ct.status === "paused") ? `
               <div class="q-progress">
                 <span class="line-track"><span class="line-fill" style="width:${pct}%"></span></span>
                 <span class="mono" style="font-size:11px;min-width:34px;text-align:right;">%${pct}</span>
@@ -764,7 +772,8 @@ function renderClientQueue() {
             ` : ""}
           </div>
           <div class="q-actions">
-            ${ct.status === "running" ? `<button type="button" class="btn btn-danger btn-sm" data-client-cancel="${esc(ct.id)}">İptal</button>` : ""}
+            ${ct.status === "running" ? `<button type="button" class="btn btn-outline btn-sm" data-client-pause="${esc(ct.id)}">Duraklat</button><button type="button" class="btn btn-danger btn-sm" data-client-cancel="${esc(ct.id)}">İptal</button>` : ""}
+            ${canResume ? `<button type="button" class="btn btn-solid btn-sm" data-client-resume="${esc(ct.id)}">Devam Et</button><button type="button" class="btn btn-danger btn-sm" data-client-cancel="${esc(ct.id)}">Sil</button>` : ""}
           </div>
         </div>
       `;
@@ -1291,7 +1300,7 @@ function openLibraryDrawer(item) {
   });
 }
 
-async function launchClientHlsTask({ outputName, segments, suggestion, hasInitSegment = false, referer }) {
+async function launchClientHlsTask({ jobId = "", outputName, segments, suggestion, hasInitSegment = false, referer }) {
   const relayUrl = normalizeRelayBase(state.settings && state.settings.relayUrl);
   const relayToken = (state.settings && state.settings.relayToken ? String(state.settings.relayToken) : "").trim();
   if (!relayUrl) {
@@ -1303,27 +1312,38 @@ async function launchClientHlsTask({ outputName, segments, suggestion, hasInitSe
     });
     return false;
   }
-  const id = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const id = jobId || `cli_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const ctrl = new AbortController();
-  const task = {
-    id,
-    outputName,
-    completed: 0,
-    total: segments.length,
-    bytes: 0,
-    status: "running",
-    log: "Cloudflare Relay ile cihaza iniyor...",
-  };
-  state.clientTasks.unshift(task);
+  const jobData = { id, outputName, segments, suggestion, hasInitSegment: Boolean(hasInitSegment), referer };
+  let task = state.clientTasks.find((t) => t.id === id);
+  if (task) {
+    task.status = "running";
+    task.log = "Kaldığı yerden devam ediyor...";
+    task.jobData = jobData;
+  } else {
+    task = {
+      id,
+      outputName,
+      completed: 0,
+      total: segments.length,
+      bytes: 0,
+      status: "running",
+      log: "Cloudflare Relay ile cihaza iniyor...",
+      jobData,
+    };
+    state.clientTasks.unshift(task);
+  }
   state.clientAborts.set(id, ctrl);
   renderChrome();
   if (state.tab === "queue") renderQueue();
-  toast(`Cihaza direkt indirme başladı (0 MB kota): ${outputName}`, {
+  toast(jobId ? `Kaldığı yerden devam ediyor: ${outputName}` : `Cihaza direkt indirme başladı (0 MB kota): ${outputName}`, {
     action: "Kuyruğu Gör",
     onAction: () => switchTab("queue"),
   });
 
+  let lastUiUpdate = 0;
   startClientHlsDownload({
+    jobId: id,
     outputName,
     segments,
     suggestion,
@@ -1331,22 +1351,30 @@ async function launchClientHlsTask({ outputName, segments, suggestion, hasInitSe
     referer,
     relayUrl,
     relayToken,
+    concurrency: Number(state.settings && state.settings.maxConcurrency) || 16,
     signal: ctrl.signal,
     onProgress: (p) => {
       if (task.status !== "running") return;
       task.completed = p.completed;
       task.total = p.total;
       task.bytes = p.bytes;
+      if (typeof p.speedBps === "number") task.speedBps = p.speedBps;
+      if (p.mode) task.mode = p.mode;
       if (p.status) task.status = p.status;
       if (p.log) task.log = p.log;
-      renderChrome();
-      if (state.tab === "queue") renderQueue();
+      const now = Date.now();
+      if (p.status === "completed" || p.completed === p.total || now - lastUiUpdate >= 250) {
+        lastUiUpdate = now;
+        renderChrome();
+        if (state.tab === "queue") renderQueue();
+      }
     },
   })
     .then((res) => {
       state.clientAborts.delete(id);
       if (task.status !== "running" && task.status !== "completed") return;
       task.status = "completed";
+      task.jobData = null;
       task.log = `Tamamlandı: ${res.finalName} (${fmtBytes(res.bytes)}) · 0 MB kota`;
       renderChrome();
       if (state.tab === "queue") renderQueue();
@@ -1355,8 +1383,12 @@ async function launchClientHlsTask({ outputName, segments, suggestion, hasInitSe
     .catch((err) => {
       state.clientAborts.delete(id);
       if (err && err.name === "AbortError") {
-        task.status = "cancelled";
-        task.log = "Kullanıcı tarafından iptal edildi.";
+        if (task.status === "paused") {
+          task.log = "Duraklatıldı · İlerleme cihaza kaydedildi.";
+        } else if (task.status !== "cancelled") {
+          task.status = "paused";
+          task.log = "Duraklatıldı · Devam edebilirsin.";
+        }
       } else {
         task.status = "error";
         task.log = (err && err.message) || "Direkt indirme hatası.";
@@ -1457,13 +1489,9 @@ async function openMovieDrawer(film) {
           <div class="drawer-meta">${esc(film.year || "")}${film.rating ? ` · ★ ${esc(film.rating)}` : ""}</div>
         </div>
       </div>
-      <div class="flow-box">
-        <div class="flow-line"><span class="mono">01</span><span><strong>Cihaza Direkt (0 MB):</strong> Cloudflare Relay üzerinden doğrudan telefonuna/PC'ne iner; Azure 100 GB kotanı harcamaz.</span></div>
-        <div class="flow-line"><span class="mono">02</span><span><strong>Sunucuya İndir:</strong> Arka planda sunucu diskine iner; tarayıcıyı kapatsan da devam eder.</span></div>
-      </div>
       <div id="movie-source-area" class="mono" style="font-size:12px;color:var(--ink-2);">Kaynaklar kontrol ediliyor...</div>
     `,
-    `<button type="button" class="btn btn-outline" id="md-direct" disabled>Cihaza Direkt (0 MB)</button><button type="button" class="btn btn-solid" id="md-go" disabled>Sunucuya İndir</button>`
+    `<button type="button" class="btn btn-outline" id="md-direct" disabled>Cihaza (0 MB)</button><button type="button" class="btn btn-solid" id="md-go" disabled>Sunucuya İndir</button>`
   );
 
   const srcArea = $("#movie-source-area");
@@ -1647,13 +1675,9 @@ async function openSeriesDrawer(series) {
           <div class="drawer-meta">${esc(series.year || "")}${series.rating ? ` · ★ ${esc(series.rating)}` : ""}${isAnime ? " · AnimePlease" : ""}</div>
         </div>
       </div>
-      <div class="flow-box">
-        <div class="flow-line"><span class="mono">01</span><span><strong>İzle / İndir (0 MB):</strong> ${isAnime ? "Gömülü Türkçe altyazılı MP4 doğrudan CDN'den gelir; Azure kotanı harcamaz." : "Cloudflare Relay ayarlıysa 0 MB sunucu kotasıyla doğrudan cihazına iner."}</span></div>
-        <div class="flow-line"><span class="mono">02</span><span><strong>Sunucuya İndir:</strong> Seçilen bölümler arka planda sunucu diskine iner.</span></div>
-      </div>
       <div id="series-area" class="mono" style="font-size:12px;color:var(--ink-2);">Sezonlar yükleniyor...</div>
     `,
-    `<button type="button" class="btn btn-outline" id="sd-direct" disabled>Cihaza Direkt (0 MB)</button><button type="button" class="btn btn-solid" id="sd-all" disabled>Sunucuya İndir</button>`
+    `<button type="button" class="btn btn-outline" id="sd-direct" disabled>Cihaza (0 MB)</button><button type="button" class="btn btn-solid" id="sd-all" disabled>Sunucuya İndir</button>`
   );
 
   const area = $("#series-area");
@@ -1714,8 +1738,9 @@ async function openSeriesDrawer(series) {
                   </div>
                 </label>
                 <div class="ep-quick-actions">
-                  <button type="button" class="ep-sub-btn" data-ep-watch="${idx}">İzle (0 MB)</button>
-                  <button type="button" class="ep-sub-btn" data-ep-direct="${idx}">İndir (0 MB)</button>
+                  ${isAnime ? `<button type="button" class="ep-sub-btn" data-ep-watch="${idx}">İzle</button>` : ""}
+                  <button type="button" class="ep-sub-btn" data-ep-direct="${idx}">0 MB İndir</button>
+                  <button type="button" class="ep-sub-btn solid" data-ep-server="${idx}">Sunucuya</button>
                 </div>
               </div>
             `;
@@ -1731,10 +1756,23 @@ async function openSeriesDrawer(series) {
       };
     });
 
+    const updateFooterCounts = () => {
+      const checkedCount = $$(".sd-cb:checked", area).length;
+      btnDirect.textContent = checkedCount > 0 ? `Cihaza 0 MB (${checkedCount})` : "Cihaza (0 MB)";
+      btnAll.textContent = checkedCount > 0 ? `Sunucuya (${checkedCount})` : "Sunucuya İndir";
+      btnDirect.disabled = checkedCount === 0;
+      btnAll.disabled = checkedCount === 0;
+    };
+
+    $$(".sd-cb", area).forEach((cb) => {
+      cb.onchange = updateFooterCounts;
+    });
+
     $("#sd-toggle-all").onclick = () => {
       const cbs = $$(".sd-cb", area);
       const allChecked = cbs.every((c) => c.checked);
       cbs.forEach((c) => { c.checked = !allChecked; });
+      updateFooterCounts();
     };
 
     const langSel = $("#sd-lang");
@@ -1886,6 +1924,43 @@ async function openSeriesDrawer(series) {
       };
     });
 
+    $$("[data-ep-server]", area).forEach((btn) => {
+      btn.onclick = async () => {
+        const ep = eps[Number(btn.dataset.epServer)];
+        if (!ep) return;
+        const old = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "...";
+        try {
+          const res = await apiQueueEpisodes({
+            episodes: [{
+              url: ep.url,
+              outputName: formatEpFileName(ep),
+              title: ep.title || ep.name || "",
+              season: ep.season,
+              episode: ep.episode,
+            }],
+            preferredLang: langSel.value || "",
+            preferredQuality: qualSel.value || "",
+          });
+          if (myModal !== state.modalSessionId) return;
+          if (!res || !res.success) throw new Error((res && res.error) || "Kuyruğa eklenemedi.");
+          toast(`Sunucuya eklendi: ${formatEpFileName(ep)}`, {
+            action: "Kuyruğu Gör",
+            onAction: () => { closeModal(); switchTab("queue"); },
+          });
+          refreshQueue();
+        } catch (err) {
+          toast(err.message || "Sunucuya eklenemedi.", { error: true });
+        } finally {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = old;
+          }
+        }
+      };
+    });
+
     if (eps.length > 0) {
       try {
         const info = await apiExtractSeriesVideo(eps[0].url);
@@ -1910,8 +1985,7 @@ async function openSeriesDrawer(series) {
       qualSel.innerHTML = `<option value="">—</option>`;
     }
 
-    btnDirect.disabled = eps.length === 0;
-    btnAll.disabled = eps.length === 0;
+    updateFooterCounts();
 
     const getChosenEpisodes = () => {
       const urls = new Set($$(".sd-cb:checked", area).map((c) => c.dataset.url));
@@ -2331,7 +2405,17 @@ async function runSearch() {
   const btn = $("#discover-submit");
   btn.disabled = true;
   btn.textContent = "...";
-  $("#discover-grid").innerHTML = `<div class="empty"><p class="mono">Aranıyor...</p></div>`;
+  $("#discover-grid").innerHTML = `
+    <div class="skeleton-grid">
+      ${Array.from({ length: 8 }).map(() => `
+        <div class="skeleton-card">
+          <div class="skeleton-poster"></div>
+          <div class="skeleton-line"></div>
+          <div class="skeleton-line short"></div>
+        </div>
+      `).join("")}
+    </div>
+  `;
   try {
     const res = await apiSearch(q, "all", state.searchAbort.signal);
     if (seq !== state.searchSeq) return;
@@ -2514,7 +2598,25 @@ function init() {
     e.preventDefault();
     runSearch();
   });
-  $("#discover-input").addEventListener("input", (e) => {
+  const discoverInput = $("#discover-input");
+  const discoverClear = $("#discover-clear");
+  const syncClearBtn = () => {
+    if (discoverClear) discoverClear.classList.toggle("hidden", !discoverInput.value.trim());
+  };
+  if (discoverClear) {
+    discoverClear.addEventListener("click", () => {
+      discoverInput.value = "";
+      syncClearBtn();
+      clearTimeout(state.searchDebounce);
+      if (state.searchAbort) state.searchAbort.abort();
+      state.discoverSearched = false;
+      state.discoverResults = [];
+      renderDiscover();
+      discoverInput.focus();
+    });
+  }
+  discoverInput.addEventListener("input", (e) => {
+    syncClearBtn();
     clearTimeout(state.searchDebounce);
     if (!e.target.value.trim()) {
       state.discoverSearched = false;
@@ -2528,27 +2630,56 @@ function init() {
   // Queue event delegation (survives periodic 1.5s re-renders without losing clicks)
   const qClientArea = $("#q-client-area");
   if (qClientArea) {
-    qClientArea.addEventListener("click", (e) => {
-      const cancelBtn = e.target.closest("[data-client-cancel]");
-      if (cancelBtn) {
-        const id = cancelBtn.dataset.clientCancel;
+    qClientArea.addEventListener("click", async (e) => {
+      const pauseBtn = e.target.closest("[data-client-pause]");
+      if (pauseBtn) {
+        const id = pauseBtn.dataset.clientPause;
+        const task = state.clientTasks.find((t) => t.id === id);
+        if (task) {
+          task.status = "paused";
+          task.log = "Duraklatıldı · İlerleme cihaza kaydedildi.";
+        }
         const ctrl = state.clientAborts.get(id);
         if (ctrl) {
           ctrl.abort();
           state.clientAborts.delete(id);
         }
+        renderChrome();
+        renderQueue();
+        return;
+      }
+      const resumeBtn = e.target.closest("[data-client-resume]");
+      if (resumeBtn) {
+        const id = resumeBtn.dataset.clientResume;
         const task = state.clientTasks.find((t) => t.id === id);
-        if (task && task.status === "running") {
-          task.status = "cancelled";
-          task.log = "Kullanıcı tarafından iptal edildi.";
+        if (task && task.jobData) {
+          await launchClientHlsTask({ ...task.jobData, jobId: id });
         }
+        return;
+      }
+      const cancelBtn = e.target.closest("[data-client-cancel]");
+      if (cancelBtn) {
+        const id = cancelBtn.dataset.clientCancel;
+        const task = state.clientTasks.find((t) => t.id === id);
+        if (task) {
+          task.status = "cancelled";
+          task.jobData = null;
+          task.log = "İptal edildi ve geçici veriler silindi.";
+        }
+        const ctrl = state.clientAborts.get(id);
+        if (ctrl) {
+          ctrl.abort();
+          state.clientAborts.delete(id);
+        }
+        await deleteSavedClientJob(id);
+        state.clientTasks = state.clientTasks.filter((t) => t.id !== id);
         renderChrome();
         renderQueue();
         return;
       }
       const clearBtn = e.target.closest("[data-client-clear]");
       if (clearBtn) {
-        state.clientTasks = state.clientTasks.filter((t) => t.status === "running");
+        state.clientTasks = state.clientTasks.filter((t) => t.status === "running" || t.status === "paused");
         renderChrome();
         renderQueue();
       }
@@ -2820,11 +2951,42 @@ function init() {
     }
   });
 
+  window.addEventListener("beforeunload", (e) => {
+    if (state.clientTasks.some((t) => t.status === "running")) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+
   renderDiscover();
   refreshHealth();
   refreshSettings();
   refreshLibrary();
   refreshQueue();
+
+  listSavedClientJobs().then((savedJobs) => {
+    if (!savedJobs.length) return;
+    for (const j of savedJobs) {
+      if (state.clientTasks.some((t) => t.id === j.id)) continue;
+      state.clientTasks.push({
+        id: j.id,
+        outputName: j.outputName,
+        completed: j.nextFlushIdx || 0,
+        total: Array.isArray(j.segments) ? j.segments.length : 0,
+        bytes: j.flushedBytes || 0,
+        status: "paused",
+        log: "Sayfa yenilendi · Kaldığı yerden devam edebilirsin.",
+        jobData: j,
+      });
+    }
+    renderChrome();
+    if (state.tab === "queue") renderQueue();
+    toast(`${savedJobs.length} yarım kalan indirme kurtarıldı — Kuyruk'tan devam edebilirsin.`, {
+      action: "Kuyruğu Gör",
+      onAction: () => switchTab("queue"),
+      ms: 6500,
+    });
+  }).catch(() => {});
 }
 
 window.addEventListener("DOMContentLoaded", init);

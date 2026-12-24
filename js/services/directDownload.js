@@ -17,6 +17,7 @@ function corsHeaders(extra = {}) {
     "Access-Control-Allow-Headers": "Range, X-Relay-Token, Content-Type",
     "Access-Control-Expose-Headers":
       "Content-Length, Content-Range, Accept-Ranges, Content-Type, Content-Disposition",
+    "Access-Control-Max-Age": "86400",
     ...extra,
   };
 }
@@ -441,7 +442,127 @@ export function isFmp4Buffer(u8) {
   return sig === "ftyp" || sig === "styp" || sig === "moof" || sig === "moov" || sig === "sidx" || sig === "mdat";
 }
 
-function triggerBrowserDownload(blob, fileName) {
+const IDB_NAME = "xdown_client_dl_v1";
+const IDB_VERSION = 1;
+
+function openClientDlDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      resolve(null);
+      return;
+    }
+    try {
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("jobs")) {
+          db.createObjectStore("jobs", { keyPath: "id" });
+        }
+        if (!db.objectStoreNames.contains("parts")) {
+          const ps = db.createObjectStore("parts", { keyPath: ["jobId", "idx"] });
+          ps.createIndex("byJob", "jobId", { unique: false });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (_) {
+      resolve(null);
+    }
+  });
+}
+
+function idbReq(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB error"));
+  });
+}
+
+function idbTxDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB tx error"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB tx aborted"));
+  });
+}
+
+function bytesToHex(u8) {
+  if (!u8 || !u8.length) return "";
+  let s = "";
+  for (let i = 0; i < u8.length; i++) {
+    s += u8[i].toString(16).padStart(2, "0");
+  }
+  return s;
+}
+
+export async function listSavedClientJobs() {
+  const db = await openClientDlDb();
+  if (!db) return [];
+  try {
+    const tx = db.transaction(["jobs"], "readonly");
+    const jobs = await idbReq(tx.objectStore("jobs").getAll());
+    return (Array.isArray(jobs) ? jobs : []).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  } catch (_) {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteSavedClientJob(jobId) {
+  if (!jobId) return;
+  const db = await openClientDlDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(["jobs", "parts"], "readwrite");
+    tx.objectStore("jobs").delete(jobId);
+    const idx = tx.objectStore("parts").index("byJob");
+    const keys = await idbReq(idx.getAllKeys(IDBKeyRange.only(jobId)));
+    for (const k of keys) {
+      tx.objectStore("parts").delete(k);
+    }
+    await idbTxDone(tx);
+  } catch (_) {
+    // ignore cleanup error
+  } finally {
+    db.close();
+  }
+}
+
+async function getSavedClientJob(db, jobId) {
+  if (!db || !jobId) return null;
+  try {
+    const tx = db.transaction(["jobs"], "readonly");
+    return (await idbReq(tx.objectStore("jobs").get(jobId))) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function saveClientJobMeta(db, job) {
+  if (!db) return;
+  const tx = db.transaction(["jobs"], "readwrite");
+  tx.objectStore("jobs").put(job);
+  await idbTxDone(tx);
+}
+
+async function saveClientJobChunk(db, job, partIdx, blob) {
+  if (!db) return;
+  const tx = db.transaction(["jobs", "parts"], "readwrite");
+  tx.objectStore("parts").put({ jobId: job.id, idx: partIdx, blob });
+  tx.objectStore("jobs").put(job);
+  await idbTxDone(tx);
+}
+
+async function readAllClientJobParts(db, jobId) {
+  const tx = db.transaction(["parts"], "readonly");
+  const idx = tx.objectStore("parts").index("byJob");
+  const rows = await idbReq(idx.getAll(IDBKeyRange.only(jobId)));
+  rows.sort((a, b) => a.idx - b.idx);
+  return rows.map((r) => r.blob);
+}
+
+function triggerBrowserDownload(blob, fileName, onCleanup = null) {
   const objUrl = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = objUrl;
@@ -452,7 +573,10 @@ function triggerBrowserDownload(blob, fileName) {
   setTimeout(() => {
     a.remove();
     try { URL.revokeObjectURL(objUrl); } catch (_) {}
-  }, 60000);
+    if (typeof onCleanup === "function") {
+      try { onCleanup(); } catch (_) {}
+    }
+  }, 180000);
 }
 
 function sleepAbortable(ms, signal) {
@@ -474,6 +598,7 @@ function sleepAbortable(ms, signal) {
 }
 
 export async function startClientHlsDownload({
+  jobId = "",
   outputName,
   segments,
   suggestion = {},
@@ -481,6 +606,7 @@ export async function startClientHlsDownload({
   referer = "",
   relayUrl = "",
   relayToken = "",
+  concurrency = 16,
   signal = null,
   onProgress = () => {},
 }) {
@@ -517,103 +643,353 @@ export async function startClientHlsDownload({
   }
 
   const trimmedToken = String(relayToken || "").trim();
-  const fetchHeaders = trimmedToken ? { "X-Relay-Token": trimmedToken } : {};
+  const effectiveJobId = jobId || `cli_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+  // Disk-backed IndexedDB persistence (works on both HTTP & HTTPS, survives refresh/crash, low RAM)
+  const db = await openClientDlDb();
+  const saved = db ? await getSavedClientJob(db, effectiveJobId) : null;
 
   const total = segments.length;
-  const results = new Array(total);
-  let nextIdx = 0;
-  let completed = 0;
-  let totalBytes = 0;
+  const pending = new Map();
+  const fallbackBlobParts = [];
+  let batchParts = [];
+  let batchBytes = 0;
+  const CHUNK_FLUSH_BYTES = 8 * 1024 * 1024;
+
+  let startIdx = saved && Number.isInteger(saved.nextFlushIdx) && saved.nextFlushIdx > 0 && saved.nextFlushIdx <= total
+    ? saved.nextFlushIdx
+    : 0;
+  let partCount = saved && Number.isInteger(saved.partCount) ? saved.partCount : 0;
+  let flushedBytes = saved && Number.isFinite(saved.flushedBytes) ? saved.flushedBytes : 0;
+  let firstHeaderSample = saved && saved.firstHeaderHex ? hexToBytes(saved.firstHeaderHex) : null;
+
+  const jobMeta = {
+    id: effectiveJobId,
+    outputName,
+    segments,
+    suggestion,
+    hasInitSegment: Boolean(hasInitSegment),
+    referer,
+    nextFlushIdx: startIdx,
+    partCount,
+    flushedBytes,
+    firstHeaderHex: firstHeaderSample ? bytesToHex(firstHeaderSample) : "",
+    updatedAt: Date.now(),
+  };
+
+  if (db) {
+    try {
+      await saveClientJobMeta(db, jobMeta);
+    } catch (_) {}
+  }
+
+  let nextIdx = startIdx;
+  let nextFlushIdx = startIdx;
+  let completed = startIdx;
+  let failedCount = 0;
+  let totalBytes = flushedBytes;
+  const maxAllowedFailures = Math.max(5, Math.ceil(total * 0.15));
+
+  if (startIdx > 0) {
+    onProgress({
+      completed,
+      total,
+      bytes: totalBytes,
+      status: "running",
+      log: `Kaldığı yerden devam ediyor (${startIdx}/${total})...`,
+    });
+  }
+
+  const requestedConcurrency = Math.max(4, Math.min(24, Number(concurrency) || 16));
+
+  // Auto-probe direct CDN fetch (skips Cloudflare Frankfurt hop if origin sends CORS headers)
+  let useDirectCdn = false;
+  let modeLabel = "CF Relay";
+  if (startIdx < total) {
+    try {
+      const probeCtrl = new AbortController();
+      const probeTimer = setTimeout(() => probeCtrl.abort(), 3500);
+      const onProbeAbort = () => probeCtrl.abort();
+      internalCtrl.signal.addEventListener("abort", onProbeAbort, { once: true });
+      try {
+        const probeResp = await fetch(segments[startIdx], {
+          method: "HEAD",
+          mode: "cors",
+          signal: probeCtrl.signal,
+        });
+        if (probeResp.ok) {
+          useDirectCdn = true;
+          modeLabel = "Direkt CDN";
+        }
+      } finally {
+        clearTimeout(probeTimer);
+        internalCtrl.signal.removeEventListener("abort", onProbeAbort);
+      }
+    } catch (_) {
+      useDirectCdn = false;
+    }
+  }
+
+  // Cap relay concurrency to 10 to avoid upstream CDN 502/503/429 rate-limits on shared Cloudflare IP
+  const effectiveConcurrency = useDirectCdn ? requestedConcurrency : Math.min(requestedConcurrency, 10);
+  const workerCount = Math.min(effectiveConcurrency, Math.max(1, total - startIdx));
+  const maxWindow = Math.max(workerCount * 4, 48);
+
+  let cooldownUntil = 0;
+  let speedWindowStart = Date.now();
+  let speedWindowBytes = 0;
+  let currentSpeedBps = 0;
+
+  let windowResolvers = [];
+  const notifyWindow = () => {
+    const list = windowResolvers;
+    windowResolvers = [];
+    for (const r of list) r();
+  };
+  const waitForWindow = () =>
+    new Promise((resolve, reject) => {
+      if (internalCtrl.signal.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+      internalCtrl.signal.addEventListener("abort", onAbort, { once: true });
+      windowResolvers.push(() => {
+        internalCtrl.signal.removeEventListener("abort", onAbort);
+        resolve();
+      });
+    });
+
+  let flushChain = Promise.resolve();
+  let flushErr = null;
+
+  const commitBatch = async () => {
+    if (!batchParts.length) return;
+    const blob = new Blob(batchParts);
+    batchParts = [];
+    const addedBytes = batchBytes;
+    batchBytes = 0;
+    flushedBytes += addedBytes;
+    const thisPartIdx = partCount++;
+    jobMeta.nextFlushIdx = nextFlushIdx;
+    jobMeta.partCount = partCount;
+    jobMeta.flushedBytes = flushedBytes;
+    jobMeta.firstHeaderHex = firstHeaderSample ? bytesToHex(firstHeaderSample) : "";
+    jobMeta.updatedAt = Date.now();
+    if (db) {
+      await saveClientJobChunk(db, jobMeta, thisPartIdx, blob);
+    } else {
+      fallbackBlobParts.push(blob);
+    }
+  };
+
+  const scheduleFlush = () => {
+    flushChain = flushChain.then(async () => {
+      if (flushErr || internalCtrl.signal.aborted) return;
+      while (pending.has(nextFlushIdx)) {
+        const chunk = pending.get(nextFlushIdx);
+        pending.delete(nextFlushIdx);
+        if (nextFlushIdx === 0 && !firstHeaderSample && chunk && chunk.length >= 8) {
+          firstHeaderSample = chunk.slice(0, 16);
+        }
+        nextFlushIdx++;
+        if (chunk && chunk.byteLength > 0) {
+          batchParts.push(chunk);
+          batchBytes += chunk.byteLength;
+          if (batchBytes >= CHUNK_FLUSH_BYTES) {
+            await commitBatch();
+          }
+        }
+        notifyWindow();
+      }
+    }).catch((err) => {
+      flushErr = err;
+      internalCtrl.abort();
+      notifyWindow();
+    });
+  };
 
   const workers = [];
-  const workerCount = Math.min(6, total);
 
   try {
-    for (let w = 0; w < workerCount; w++) {
-      workers.push((async () => {
-        try {
-          while (true) {
-            if (internalCtrl.signal.aborted) {
-              throw new DOMException("Aborted", "AbortError");
-            }
-            const i = nextIdx++;
-            if (i >= total) break;
-
-            const targetUrl = segments[i];
-            const proxied = buildRelayUrl(base, trimmedToken, targetUrl, referer, "", false);
-            let lastErr = null;
-            let dec = null;
-
-            for (let attempt = 1; attempt <= 3; attempt++) {
+    if (startIdx < total) {
+      for (let w = 0; w < workerCount; w++) {
+        workers.push((async () => {
+          try {
+            while (true) {
               if (internalCtrl.signal.aborted) {
                 throw new DOMException("Aborted", "AbortError");
               }
-              try {
-                const resp = await fetch(proxied, {
-                  method: "GET",
-                  headers: fetchHeaders,
-                  signal: internalCtrl.signal,
-                });
-                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                const ab = await resp.arrayBuffer();
-                if (hasInitSegment && i === 0) {
-                  dec = new Uint8Array(ab);
-                } else {
-                  const mediaIdx = hasInitSegment ? i - 1 : i;
-                  dec = await decryptSegment(
-                    new Uint8Array(ab),
-                    method,
-                    key,
-                    iv,
-                    stripBytes,
-                    mediaSequence,
-                    mediaIdx,
-                    cachedCryptoKey
-                  );
+              while (nextIdx - nextFlushIdx >= maxWindow && nextIdx < total) {
+                await waitForWindow();
+              }
+              if (internalCtrl.signal.aborted) {
+                throw new DOMException("Aborted", "AbortError");
+              }
+              const i = nextIdx++;
+              if (i >= total) break;
+
+              const targetUrl = segments[i];
+              // Token in query string avoids custom headers -> CORS simple request (0 OPTIONS preflights)
+              const proxied = buildRelayUrl(base, trimmedToken, targetUrl, referer, "", true);
+              let lastErr = null;
+              let dec = null;
+
+              for (let attempt = 1; attempt <= 5; attempt++) {
+                if (internalCtrl.signal.aborted) {
+                  throw new DOMException("Aborted", "AbortError");
                 }
-                break;
-              } catch (err) {
-                if (err && err.name === "AbortError") throw err;
-                lastErr = err;
-                if (attempt < 3) {
-                  await sleepAbortable(700 * attempt, internalCtrl.signal);
+                const waitCd = cooldownUntil - Date.now();
+                if (waitCd > 0) {
+                  await sleepAbortable(waitCd, internalCtrl.signal);
+                }
+                const fetchUrl = (useDirectCdn && attempt === 1) ? targetUrl : proxied;
+                const segCtrl = new AbortController();
+                const segTimer = setTimeout(() => segCtrl.abort(), 18000);
+                const onParentAbort = () => segCtrl.abort();
+                internalCtrl.signal.addEventListener("abort", onParentAbort, { once: true });
+                try {
+                  const resp = await fetch(fetchUrl, {
+                    method: "GET",
+                    signal: segCtrl.signal,
+                  });
+                  if (!resp.ok) {
+                    if (useDirectCdn && fetchUrl === targetUrl) {
+                      useDirectCdn = false;
+                      modeLabel = "CF Relay";
+                    }
+                    let detail = `HTTP ${resp.status}`;
+                    try {
+                      const ct = resp.headers.get("content-type") || "";
+                      if (ct.includes("application/json")) {
+                        const j = await resp.json();
+                        if (j && j.error) detail = `HTTP ${resp.status} (${j.error})`;
+                      }
+                    } catch (_) {}
+                    if (resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504) {
+                      cooldownUntil = Math.max(cooldownUntil, Date.now() + 1200);
+                    }
+                  if (resp.status === 404 && attempt >= 2) {
+                    lastErr = new Error(detail);
+                    break;
+                  }
+                  throw new Error(detail);
+                  }
+                  const ab = await resp.arrayBuffer();
+                  if (hasInitSegment && i === 0) {
+                    dec = new Uint8Array(ab);
+                  } else {
+                    const mediaIdx = hasInitSegment ? i - 1 : i;
+                    dec = await decryptSegment(
+                      new Uint8Array(ab),
+                      method,
+                      key,
+                      iv,
+                      stripBytes,
+                      mediaSequence,
+                      mediaIdx,
+                      cachedCryptoKey
+                    );
+                  }
+                  break;
+                } catch (err) {
+                  if (internalCtrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
+                  if (useDirectCdn && fetchUrl === targetUrl) {
+                    useDirectCdn = false;
+                    modeLabel = "CF Relay";
+                  }
+                  lastErr = (err && err.name === "AbortError") ? new Error("Parça zaman aşımı (18 sn)") : err;
+                  if (attempt < 5) {
+                    const backoff = Math.min(5000, 700 * Math.pow(1.8, attempt - 1)) + Math.floor(Math.random() * 350);
+                    await sleepAbortable(backoff, internalCtrl.signal);
+                  }
+                } finally {
+                  clearTimeout(segTimer);
+                  internalCtrl.signal.removeEventListener("abort", onParentAbort);
                 }
               }
-            }
 
-            if (!dec) {
-              throw new Error(`Parça #${i} indirilemedi: ${(lastErr && lastErr.message) || "Hata"}`);
-            }
+              if (!dec) {
+                if (hasInitSegment && i === 0) {
+                  throw new Error(`Başlangıç parçası (#0) indirilemedi: ${(lastErr && lastErr.message) || "Hata"}`);
+                }
+                failedCount++;
+                if (failedCount > maxAllowedFailures) {
+                  throw new Error(`Çok fazla parça başarısız (${failedCount}/${total}): ${(lastErr && lastErr.message) || "Hata"}`);
+                }
+                dec = new Uint8Array(0);
+              }
 
-            if (internalCtrl.signal.aborted) {
-              throw new DOMException("Aborted", "AbortError");
-            }
+              if (internalCtrl.signal.aborted) {
+                throw new DOMException("Aborted", "AbortError");
+              }
 
-            results[i] = dec;
-            completed++;
-            totalBytes += dec.byteLength;
-            onProgress({ completed, total, bytes: totalBytes, status: "running", log: "" });
+              pending.set(i, dec);
+              completed++;
+              totalBytes += dec.byteLength;
+              speedWindowBytes += dec.byteLength;
+              const nowMs = Date.now();
+              const elapsedMs = nowMs - speedWindowStart;
+              if (elapsedMs >= 800) {
+                const inst = (speedWindowBytes * 1000) / elapsedMs;
+                currentSpeedBps = currentSpeedBps > 0 ? currentSpeedBps * 0.4 + inst * 0.6 : inst;
+                speedWindowStart = nowMs;
+                speedWindowBytes = 0;
+              }
+              scheduleFlush();
+              onProgress({
+                completed,
+                total,
+                bytes: totalBytes,
+                speedBps: currentSpeedBps,
+                mode: modeLabel,
+                status: "running",
+                log: "",
+              });
+            }
+          } catch (err) {
+            internalCtrl.abort();
+            notifyWindow();
+            throw err;
           }
-        } catch (err) {
-          internalCtrl.abort();
-          throw err;
-        }
-      })());
+        })());
+      }
+
+      await Promise.all(workers);
     }
 
-    await Promise.all(workers);
+    await flushChain;
 
+    if (flushErr) throw flushErr;
     if (internalCtrl.signal.aborted) {
       throw new DOMException("Aborted", "AbortError");
     }
 
-    const fmp4 = results.length > 0 && isFmp4Buffer(results[0]);
+    if (batchParts.length > 0) {
+      await commitBatch();
+    }
+
+    const fmp4 = firstHeaderSample ? isFmp4Buffer(firstHeaderSample) : false;
     const cleanBase = String(outputName || "video").replace(/\.(mp4|ts|mkv)$/i, "") || "video";
     const finalName = `${cleanBase}.${fmp4 ? "mp4" : "ts"}`;
     const mime = fmp4 ? "video/mp4" : "video/mp2t";
 
-    const blob = new Blob(results, { type: mime });
-    triggerBrowserDownload(blob, finalName);
+    const allParts = db ? await readAllClientJobParts(db, effectiveJobId) : fallbackBlobParts;
+    const blob = new Blob(allParts, { type: mime });
+    fallbackBlobParts.length = 0;
+
+    // Remove job metadata immediately so refresh won't re-show as unfinished; clean up parts after browser starts saving
+    if (db) {
+      try {
+        const tx = db.transaction(["jobs"], "readwrite");
+        tx.objectStore("jobs").delete(effectiveJobId);
+        await idbTxDone(tx);
+      } catch (_) {}
+    }
+
+    triggerBrowserDownload(blob, finalName, () => {
+      deleteSavedClientJob(effectiveJobId);
+    });
 
     onProgress({
       completed: total,
@@ -621,11 +997,19 @@ export async function startClientHlsDownload({
       bytes: totalBytes,
       status: "completed",
       finalName,
-      log: `Cihaza indirildi (${finalName}) · 0 MB sunucu kotası`,
+      log: failedCount > 0
+        ? `Cihaza indirildi (${finalName}) · ${failedCount} eksik parça atlandı · 0 MB kota`
+        : `Cihaza indirildi (${finalName}) · 0 MB sunucu kotası`,
     });
 
     return { finalName, bytes: totalBytes, fmp4 };
   } finally {
     if (signal) signal.removeEventListener("abort", onExternalAbort);
+    pending.clear();
+    batchParts.length = 0;
+    fallbackBlobParts.length = 0;
+    if (db) {
+      try { db.close(); } catch (_) {}
+    }
   }
 }
