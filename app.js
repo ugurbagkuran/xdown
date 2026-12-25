@@ -23,7 +23,7 @@ import {
   apiGetTransferStatus,
   subtitleDownloadUrl,
   subtitlesZipUrl,
-} from "./js/services/api.js?v=6.0";
+} from "./js/services/api.js?v=6.8";
 import {
   CLOUDFLARE_WORKER_SOURCE,
   buildRelayUrl,
@@ -32,7 +32,7 @@ import {
   normalizeRelayBase,
   startClientHlsDownload,
   testRelayConnection,
-} from "./js/services/directDownload.js?v=6.7";
+} from "./js/services/directDownload.js?v=6.8";
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -69,6 +69,7 @@ const state = {
   tasks: [],
   clientTasks: [],
   clientAborts: new Map(),
+  clientPromises: new Map(),
   hiddenFinishedTaskIds: new Set(),
   expandedBatches: new Set(),
   lastCompletedCount: -1,
@@ -1342,7 +1343,7 @@ async function launchClientHlsTask({ jobId = "", outputName, segments, suggestio
   });
 
   let lastUiUpdate = 0;
-  startClientHlsDownload({
+  const dlPromise = startClientHlsDownload({
     jobId: id,
     outputName,
     segments,
@@ -1396,7 +1397,13 @@ async function launchClientHlsTask({ jobId = "", outputName, segments, suggestio
       }
       renderChrome();
       if (state.tab === "queue") renderQueue();
+    })
+    .finally(() => {
+      if (state.clientPromises.get(id) === dlPromise) {
+        state.clientPromises.delete(id);
+      }
     });
+  state.clientPromises.set(id, dlPromise);
   return true;
 }
 
@@ -1587,7 +1594,7 @@ async function openMovieDrawer(film) {
         statusEl.innerHTML = `<span style="color:var(--danger);">Bu kaynakta ses ve görüntü ayrı akışlarda (muxing gerekir). Sunucuya İndir seçeneğini kullan.</span>`;
         directBtn.disabled = false;
         goBtn.disabled = false;
-        directBtn.textContent = "Cihaza Direkt (0 MB)";
+        directBtn.textContent = "Cihaza (0 MB)";
         return;
       }
       const outputName = safeOutputName(film.title);
@@ -1607,7 +1614,7 @@ async function openMovieDrawer(film) {
       statusEl.innerHTML = `<span style="color:var(--danger);">${esc(err.message)}</span>`;
       directBtn.disabled = false;
       goBtn.disabled = false;
-      directBtn.textContent = "Cihaza Direkt (0 MB)";
+      directBtn.textContent = "Cihaza (0 MB)";
     }
   };
 
@@ -1933,15 +1940,15 @@ async function openSeriesDrawer(series) {
         btn.textContent = "...";
         try {
           const res = await apiQueueEpisodes({
+            seriesTitle: series.title,
             episodes: [{
               url: ep.url,
-              outputName: formatEpFileName(ep),
-              title: ep.title || ep.name || "",
               season: ep.season,
               episode: ep.episode,
+              name: ep.name || ep.title || "",
             }],
-            preferredLang: langSel.value || "",
-            preferredQuality: qualSel.value || "",
+            lang: langSel.value || undefined,
+            quality: qualSel.value || undefined,
           });
           if (myModal !== state.modalSessionId) return;
           if (!res || !res.success) throw new Error((res && res.error) || "Kuyruğa eklenemedi.");
@@ -2118,9 +2125,7 @@ async function openSeriesDrawer(series) {
         directLinksEl.innerHTML = `<span style="color:var(--danger);">${esc(err.message || "Bağlantı hatası.")}</span>`;
       } finally {
         if (btnDirect.isConnected) {
-          btnDirect.disabled = false;
-          btnAll.disabled = false;
-          btnDirect.textContent = "Cihaza Direkt (0 MB)";
+          updateFooterCounts();
         }
       }
     };
@@ -2155,8 +2160,7 @@ async function openSeriesDrawer(series) {
         switchTab("queue");
       } catch (err) {
         toast(err.message, { error: true });
-        btnDirect.disabled = false;
-        btnAll.disabled = false;
+        if (btnAll.isConnected) updateFooterCounts();
       }
     };
   };
@@ -2651,6 +2655,9 @@ function init() {
       const resumeBtn = e.target.closest("[data-client-resume]");
       if (resumeBtn) {
         const id = resumeBtn.dataset.clientResume;
+        if (state.clientAborts.has(id)) return;
+        const prev = state.clientPromises.get(id);
+        if (prev) await prev.catch(() => {});
         const task = state.clientTasks.find((t) => t.id === id);
         if (task && task.jobData) {
           await launchClientHlsTask({ ...task.jobData, jobId: id });
@@ -2671,6 +2678,8 @@ function init() {
           ctrl.abort();
           state.clientAborts.delete(id);
         }
+        const prev = state.clientPromises.get(id);
+        if (prev) await prev.catch(() => {});
         await deleteSavedClientJob(id);
         state.clientTasks = state.clientTasks.filter((t) => t.id !== id);
         renderChrome();
@@ -2937,7 +2946,7 @@ function init() {
       toast(err.message, { error: true });
     } finally {
       btn.disabled = false;
-      btn.textContent = "Kaydet";
+      btn.textContent = "Ayarları Kaydet";
     }
   });
 
@@ -2966,22 +2975,29 @@ function init() {
 
   listSavedClientJobs().then((savedJobs) => {
     if (!savedJobs.length) return;
+    let restoredCount = 0;
     for (const j of savedJobs) {
+      if (!j || !j.nextFlushIdx || j.nextFlushIdx <= 0) {
+        if (j && j.id) deleteSavedClientJob(j.id);
+        continue;
+      }
       if (state.clientTasks.some((t) => t.id === j.id)) continue;
       state.clientTasks.push({
         id: j.id,
         outputName: j.outputName,
-        completed: j.nextFlushIdx || 0,
+        completed: j.nextFlushIdx,
         total: Array.isArray(j.segments) ? j.segments.length : 0,
         bytes: j.flushedBytes || 0,
         status: "paused",
         log: "Sayfa yenilendi · Kaldığı yerden devam edebilirsin.",
         jobData: j,
       });
+      restoredCount++;
     }
+    if (restoredCount === 0) return;
     renderChrome();
     if (state.tab === "queue") renderQueue();
-    toast(`${savedJobs.length} yarım kalan indirme kurtarıldı — Kuyruk'tan devam edebilirsin.`, {
+    toast(`${restoredCount} yarım kalan indirme kurtarıldı — Kuyruk'tan devam edebilirsin.`, {
       action: "Kuyruğu Gör",
       onAction: () => switchTab("queue"),
       ms: 6500,

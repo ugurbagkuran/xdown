@@ -925,7 +925,21 @@ impl TaskManager {
             let mut last_err = String::new();
             let mut finished_ok = false;
 
-            while attempt < 3 && !cancelled.load(Ordering::Relaxed) {
+            let sleep_cancelable = |secs: u64, cancelled: &Arc<AtomicBool>| {
+                let c = cancelled.clone();
+                async move {
+                    let ticks = (secs * 1000) / 250;
+                    for _ in 0..ticks {
+                        if c.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            };
+            let retry_backoffs: [u64; 5] = [2, 4, 6, 10, 15];
+
+            while attempt < 6 && !cancelled.load(Ordering::Relaxed) {
                 attempt += 1;
                 let mut req = self
                     .client
@@ -945,23 +959,47 @@ impl TaskManager {
                 let mut resp = match resp_res {
                     Ok(Ok(r)) if r.status().is_success() => r,
                     Ok(Ok(r)) => {
-                        last_err = format!("MP4 HTTP hatası: {}", r.status().as_u16());
-                        if attempt < 3 {
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        let code = r.status().as_u16();
+                        last_err = format!("MP4 HTTP hatası: {}", code);
+                        let is_busy = matches!(code, 429 | 502 | 503 | 504);
+                        let wait_secs = if is_busy {
+                            r.headers()
+                                .get(reqwest::header::RETRY_AFTER)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .map(|n| n.clamp(2, 20))
+                                .unwrap_or_else(|| retry_backoffs[(attempt - 1).min(retry_backoffs.len() - 1)])
+                        } else {
+                            2
+                        };
+                        if is_busy {
+                            let mut tasks = self.tasks.write().await;
+                            if let Some(t) = tasks.get_mut(&task_id) {
+                                push_log(
+                                    t,
+                                    format!(
+                                        "Kaynak sunucu yoğun (HTTP {}), {} sn sonra tekrar deneniyor ({}/6)...",
+                                        code, wait_secs, attempt
+                                    ),
+                                );
+                            }
+                        }
+                        if attempt < 6 {
+                            sleep_cancelable(wait_secs, &cancelled).await;
                         }
                         continue;
                     }
                     Ok(Err(e)) => {
                         last_err = format!("MP4 bağlantı hatası: {}", e);
-                        if attempt < 3 {
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        if attempt < 6 {
+                            sleep_cancelable(retry_backoffs[(attempt - 1).min(retry_backoffs.len() - 1)], &cancelled).await;
                         }
                         continue;
                     }
                     Err(_) => {
                         last_err = "MP4 yanıt zaman aşımı (30 sn).".to_string();
-                        if attempt < 3 {
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        if attempt < 6 {
+                            sleep_cancelable(retry_backoffs[(attempt - 1).min(retry_backoffs.len() - 1)], &cancelled).await;
                         }
                         continue;
                     }

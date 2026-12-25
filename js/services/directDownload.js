@@ -499,8 +499,21 @@ export async function listSavedClientJobs() {
   const db = await openClientDlDb();
   if (!db) return [];
   try {
-    const tx = db.transaction(["jobs"], "readonly");
+    const tx = db.transaction(["jobs", "parts"], "readwrite");
     const jobs = await idbReq(tx.objectStore("jobs").getAll());
+    const validIds = new Set((Array.isArray(jobs) ? jobs : []).map((j) => j && j.id).filter(Boolean));
+    try {
+      const partKeys = await idbReq(tx.objectStore("parts").getAllKeys());
+      if (Array.isArray(partKeys)) {
+        for (const k of partKeys) {
+          const jid = Array.isArray(k) ? k[0] : null;
+          if (jid && !validIds.has(jid)) {
+            tx.objectStore("parts").delete(k);
+          }
+        }
+      }
+    } catch (_) {}
+    await idbTxDone(tx).catch(() => {});
     return (Array.isArray(jobs) ? jobs : []).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   } catch (_) {
     return [];
@@ -1005,6 +1018,7 @@ export async function startClientHlsDownload({
     return { finalName, bytes: totalBytes, fmp4 };
   } finally {
     if (signal) signal.removeEventListener("abort", onExternalAbort);
+    await flushChain.catch(() => {});
     pending.clear();
     batchParts.length = 0;
     fallbackBlobParts.length = 0;
